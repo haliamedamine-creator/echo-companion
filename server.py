@@ -144,6 +144,15 @@ _RX_CHAT_FIRST = re.compile(
     r"\b(your name|who are you|how are you|what can you do|what are you|tell me a joke|thank you|thanks|"
     r"hello|hi|hey|good (morning|evening|night|afternoon)|how'?s it going|what time is it|what'?s the time|"
     r"what (is|'s) the (time|date|day)|what day is it|what'?s the date|i love you)\b", re.I)
+# Fast deterministic intents (no LLM, ~0.02 s):
+_RX_TIME = re.compile(r"\b(what time is it|what'?s the time|current time|time now)\b", re.I)
+_RX_DATE = re.compile(r"\b(what day is it|what'?s the date|what is the date|current date|today'?s date)\b", re.I)
+_RX_BATTERY = re.compile(r"\b(battery|battery level|charge|how much battery|power level)\b", re.I)
+_RX_WIFI = re.compile(r"\b(wifi|wi-?fi|wireless|network|signal|ssid|connected to|what network)\b", re.I)
+_RX_STOP = re.compile(r"\b(stop|shut up|be quiet|quiet|cancel|halt|enough)\b", re.I)
+_RX_TORCH = re.compile(r"\b(torch|flashlight)\b.{0,12}\b(on|off|enable|disable|turn)\b|\b(turn|switch)\b.{0,12}\b(torch|flashlight)\b", re.I)
+_RX_VOLUME = re.compile(r"\b(volume|loudness)\b.{0,12}\b(up|down|high|low|max|min|mute|unmute|set)\b|\b(set|change)\b.{0,12}\b(volume|loudness)\b", re.I)
+_RX_BRIGHTNESS = re.compile(r"\b(brightness|screen brightness)\b.{0,12}\b(up|down|high|low|max|min|set)\b|\b(set|change)\b.{0,12}\b(brightness|screen brightness)\b", re.I)
 _RX_MATH = re.compile(
     r"(\d+\s*(\+|-|\*|/|x|×|÷)\s*\d+|\bplus\b|\bminus\b|\btimes\b|\bmultiplied\b|\bdivided\b|\bpercent\b|"
     r"square root|squared|half of|double)", re.I)
@@ -187,12 +196,29 @@ _RX_ANGER = re.compile(
 
 def route_intent(text: str) -> str:
     """Fast deterministic intent router:
-    angry | forget | remember | recall | weather | places | vision | search | chat."""
+    stop | angry | time | date | battery | wifi | torch | volume | brightness |
+    forget | remember | recall | weather | places | vision | search | chat."""
     t = (text or "").strip()
     if not t:
         return "chat"
+    if _RX_STOP.search(t):
+        return "stop"
     if _RX_ANGER.search(t):
         return "angry"
+    if _RX_TIME.search(t):
+        return "time"
+    if _RX_DATE.search(t):
+        return "date"
+    if _RX_BATTERY.search(t):
+        return "battery"
+    if _RX_WIFI.search(t):
+        return "wifi"
+    if _RX_TORCH.search(t):
+        return "torch"
+    if _RX_VOLUME.search(t):
+        return "volume"
+    if _RX_BRIGHTNESS.search(t):
+        return "brightness"
     if _RX_FORGET.search(t):
         return "forget"
     if _RX_REMEMBER.match(t) or _RX_NAME.match(t):
@@ -317,6 +343,114 @@ def llama_chat(messages, tools=None, max_tokens: int = 300, temperature: float =
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
     return _post_llama("/v1/chat/completions", payload, timeout=timeout)
+
+
+async def llama_chat_stream(messages, tools=None, max_tokens: int = 300, temperature: float = 0.6, timeout: float = 300.0):
+    """Stream chat completions from llama-server. Yields (content_delta, finish_reason)."""
+    payload = {
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": True,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        LLAMA_URL + "/v1/chat/completions", data=data, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    loop = asyncio.get_event_loop()
+    try:
+        resp = await loop.run_in_executor(None, lambda: urllib.request.urlopen(req, timeout=timeout))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")[:500]
+        yield "", f"error: HTTP {e.code}: {body}"
+        return
+    except Exception as e:
+        yield "", f"error: {type(e).__name__}: {e}"
+        return
+
+    async for line in _iter_lines(resp):
+        if not line:
+            continue
+        if line.startswith("data: "):
+            line = line[6:]
+        if line == "[DONE]":
+            break
+        try:
+            chunk = json.loads(line)
+        except Exception:
+            continue
+        choices = chunk.get("choices", [])
+        if not choices:
+            continue
+        delta = choices[0].get("delta", {})
+        content = delta.get("content")
+        finish_reason = choices[0].get("finish_reason")
+        if content:
+            yield content, None
+        if finish_reason:
+            yield "", finish_reason
+            break
+
+
+async def _iter_lines(resp):
+    """Async iterator over response lines."""
+    loop = asyncio.get_event_loop()
+    while True:
+        line = await loop.run_in_executor(None, resp.readline)
+        if not line:
+            break
+        yield line.decode("utf-8", "replace").rstrip("\n")
+
+
+# ----------------------------------------------------------------------------
+# Streaming helpers
+# ----------------------------------------------------------------------------
+_SENTENCE_END = re.compile(r'[.!?]["\')]\s*$|[.!?]["\')]\s+(?=[A-Z])')
+
+
+async def _sentence_stream_from_llm(text_gen):
+    """Take an async generator of (content_delta, finish_reason) and yield complete sentences."""
+    buffer = ""
+    async for content, finish in text_gen:
+        if finish and "error" in finish:
+            # error from llama_chat_stream
+            log(f"llama stream error: {finish}")
+            if buffer.strip():
+                yield buffer.strip()
+            return
+        if content:
+            buffer += content
+            # Check for sentence endings
+            while True:
+                m = _SENTENCE_END.search(buffer)
+                if not m:
+                    break
+                end = m.end()
+                sentence = buffer[:end].strip()
+                if sentence:
+                    yield sentence
+                buffer = buffer[end:]
+    if buffer.strip():
+        yield buffer.strip()
+
+
+# Build messages for a chat turn (used by both streaming and non-streaming)
+def _build_chat_messages(self, text: str, stamp: str, net_note: str) -> list[dict]:
+    followup = re.search(
+        r"\b(it|its|that|this|they|them|those|these|he|she|his|her|their|there|then|also|too|and|but|why|more|else|another|again)\b",
+        text.lower(),
+    )
+    facts = memory.relevant_facts(text, 4)
+    mem_line = ("Remembered facts: " + "; ".join(facts) + "\n") if facts else ""
+    llm_user = f"[{stamp} | Network: {net_note}]\n{mem_line}{text}"
+    return (
+        [{"role": "system", "content": self._chat_prompt()}]
+        + (self.history[-2:] if followup else [])
+        + [{"role": "user", "content": llm_user}]
+    )
 
 
 def llama_vision(data_uri: str, question: str, max_tokens: int = 140, temperature: float = 0.3, timeout: float = 360.0) -> str:
@@ -960,13 +1094,33 @@ class Companion:
         final_text = ""
         card_shown = False
         tools_used: list[str] = []
+        sentences: list[str] = []
 
+        async def chat_answer_streaming():
+            """Stream chat completion and yield sentences as they complete."""
+            log(f"tts: chat_answer_streaming started")
+            followup = re.search(
+                r"\b(it|its|that|this|they|them|those|these|he|she|his|her|their|there|then|also|too|and|but|why|more|else|another|again)\b",
+                text.lower(),
+            )
+            facts = memory.relevant_facts(text, 4)
+            mem_line = ("Remembered facts: " + "; ".join(facts) + "\n") if facts else ""
+            llm_user = f"[{stamp} | Network: {net_note}]\n{mem_line}{text}"
+            messages = (
+                [{"role": "system", "content": self._chat_prompt()}]
+                + (self.history[-2:] if followup else [])
+                + [{"role": "user", "content": llm_user}]
+            )
+            text_gen = llama_chat_stream(messages, None, 80, 0.5)
+            count = 0
+            async for sentence in _sentence_stream_from_llm(text_gen):
+                count += 1
+                log(f"tts: chat_answer_streaming yielding sentence {count}: {sentence[:60]!r}")
+                yield sentence
+            log(f"tts: chat_answer_streaming completed, yielded {count} sentences")
+
+        # keep a non-streaming version for search summary and other non-chat uses
         async def chat_answer(max_tokens: int = 80, temperature: float = 0.5) -> str:
-            """Direct single-shot chat completion (no tool loop).
-
-            The previous exchange is only included for follow-up style messages
-            (pronouns / "and", "why", "more", ...), keeping normal chat prompts tiny.
-            """
             followup = re.search(
                 r"\b(it|its|that|this|they|them|those|these|he|she|his|her|their|there|then|also|too|and|but|why|more|else|another|again)\b",
                 text.lower(),
@@ -1070,6 +1224,75 @@ class Companion:
                     await self.show_card(f"Memory · {len(facts)} facts", "\n".join(lines), None, 25)
                     card_shown = True
 
+        # ---- fast path: STOP - interrupt current speech/turn ----
+        elif intent == "stop":
+            final_text = "Okay."
+            turn["stop"] = True
+            log("stop: user requested stop")
+
+        # ---- fast path: TIME ----
+        elif intent == "time":
+            tools_used.append("time")
+            now = time.strftime("%I:%M %p").lstrip("0")
+            final_text = f"It's {now}."
+            turn["time"] = now
+
+        # ---- fast path: DATE ----
+        elif intent == "date":
+            tools_used.append("date")
+            today = time.strftime("%A, %B %d, %Y")
+            final_text = f"Today is {today}."
+            turn["date"] = today
+
+        # ---- fast path: BATTERY ----
+        elif intent == "battery":
+            tools_used.append("battery")
+            bat = await asyncio.to_thread(get_battery)
+            pct = bat.get("percentage")
+            status = bat.get("status", "").lower()
+            if pct is not None:
+                extra = f" and {status}" if status else ""
+                final_text = f"Battery is at {pct} percent{extra}."
+                turn["battery"] = {"percentage": pct, "status": status}
+            else:
+                final_text = "I couldn't read the battery level."
+
+        # ---- fast path: WIFI / network ----
+        elif intent == "wifi":
+            tools_used.append("wifi")
+            online, wifi = await asyncio.gather(
+                asyncio.to_thread(search.is_online),
+                asyncio.to_thread(get_wifi),
+            )
+            if wifi and wifi.get("ssid"):
+                rssi = wifi.get("rssi")
+                extra = f" ({rssi} dBm)" if rssi else ""
+                final_text = f"Connected to {wifi['ssid']}{extra}."
+            elif online:
+                final_text = "Online, but I couldn't read the Wi-Fi name."
+            else:
+                final_text = "Offline — no network connection."
+            turn["wifi"] = {"online": online, "ssid": wifi.get("ssid") if wifi else None, "rssi": wifi.get("rssi") if wifi else None}
+
+        # ---- fast path: TORCH / flashlight ----
+        elif intent == "torch":
+            tools_used.append("torch")
+            # termux has no native torch API; suggest the user use quick settings
+            final_text = "I can't control the flashlight directly. Swipe down from the top and tap the torch icon."
+            turn["torch"] = {"note": "no_termux_api"}
+
+        # ---- fast path: VOLUME ----
+        elif intent == "volume":
+            tools_used.append("volume")
+            final_text = "I can't change the volume directly. Use the volume buttons on the side."
+            turn["volume"] = {"note": "no_termux_api"}
+
+        # ---- fast path: BRIGHTNESS ----
+        elif intent == "brightness":
+            tools_used.append("brightness")
+            final_text = "I can't change the screen brightness. Swipe down from the top and adjust the slider."
+            turn["brightness"] = {"note": "no_termux_api"}
+
         # ---- fast path: insults -> grumpy reply + RED angry eyes (no LLM) ----
         elif intent == "angry":
             final_text = random.choice(ANGRY_REPLIES)
@@ -1168,6 +1391,15 @@ class Companion:
                 tools_used.append("memory")
                 turn["memory"] = {"action": "answer", "fact": fact_ans}
                 final_text = fact_ans
+            elif intent == "chat":
+                # For chat, use streaming to get both the reply and TTS in one pass
+                log(f"chat: collecting streaming reply for intent=chat")
+                sentences.clear()
+                async for sentence in chat_answer_streaming():
+                    if sentence:
+                        sentences.append(sentence)
+                final_text = " ".join(sentences) if sentences else ""
+                log(f"chat: collected {len(sentences)} sentences: {final_text[:80]!r}")
             else:
                 final_text = await chat_answer()
 
@@ -1198,9 +1430,20 @@ class Companion:
                 # hold the glare for the whole grumpy reply (no mid-TTS cool-down);
                 # the hold timer is re-armed below once the reply has finished
                 self._cancel_calm_down()
-            speech = final_text if len(final_text) <= 600 else final_text[:597] + "…"
-            tts = await asyncio.to_thread(audio.say, speech)
+
+            if intent == "chat" and 'sentences' in locals() and sentences:
+                # Streaming: speak the sentences we already collected
+                log(f"tts: using collected sentences for chat, count={len(sentences)}")
+                async def sentence_gen():
+                    for s in sentences:
+                        yield s
+                tts = await audio.say_streaming(sentence_gen())
+            else:
+                log(f"tts: using regular say for intent={intent}, final_text_len={len(final_text)}")
+                speech = final_text if len(final_text) <= 600 else final_text[:597] + "…"
+                tts = await asyncio.to_thread(audio.say, speech)
             turn["tts"] = tts
+            log(f"tts: completed, ok={tts.get('ok')}, first_audio={tts.get('first_audio_s')}, duration={tts.get('duration_s')}, sentences={tts.get('sentences')}")
             if not tts.get("ok"):
                 log(f"tts failed: {tts}")
 

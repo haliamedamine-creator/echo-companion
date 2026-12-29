@@ -16,6 +16,7 @@ CLI:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import queue
@@ -812,6 +813,52 @@ def say(text: str, wait: bool = True) -> dict:
         "ok": True,
         "engine": engine,
         "sentences": len(sentences),
+        "duration_s": round(total, 2),
+        "first_audio_s": round(first_audio or 0.0, 2),
+        "errors": errors[:3],
+    }
+
+
+# ----------------------------------------------------------------------------
+# Streaming TTS: play sentences as they arrive from LLM
+# ----------------------------------------------------------------------------
+async def say_streaming(sentence_gen, wait: bool = True) -> dict:
+    """Consume an async generator of sentence strings, synthesise and play each
+    as it arrives. Returns aggregate stats like `say()`."""
+    t0 = time.time()
+    first_audio = None
+    total = 0.0
+    engine = "piper"
+    errors: list[str] = []
+    count = 0
+
+    async for sentence in sentence_gen:
+        if not sentence:
+            continue
+        count += 1
+        try:
+            wav = await asyncio.to_thread(synthesize, sentence)
+            if first_audio is None:
+                first_audio = time.time() - t0
+            dur = await asyncio.to_thread(play, wav)
+            total += dur
+        except Exception as e:
+            errors.append(str(e)[:160])
+            engine = "termux-tts-speak"
+            fb = await asyncio.to_thread(_fallback_speak, sentence, wait=True)
+            if not fb.get("ok") and fb.get("error"):
+                errors.append(fb["error"])
+
+    if count == 0:
+        return {"ok": True, "skipped": True}
+
+    if total <= 0:
+        return {"ok": False, "engine": engine, "errors": errors[:3]}
+
+    return {
+        "ok": True,
+        "engine": engine,
+        "sentences": count,
         "duration_s": round(total, 2),
         "first_audio_s": round(first_audio or 0.0, 2),
         "errors": errors[:3],

@@ -153,7 +153,14 @@ One-time setup (already done on the reference phone; reproducible with `scripts/
    - `~/.shortcuts/tasks/Echo Stop` → runs `stop.sh`
    - `~/.termux/boot/00-companion.sh` → starts the stack ~8 s after boot (Termux:Boot)
    - `allow-external-apps = true` in `~/.termux/termux.properties`
-3. On the home screen: touch & hold an empty spot → **Widgets** → **Termux:Widget** → drag the shortcut widget out → pick **Echo**.
+3. **Allow the background task to open the browser** — Android 10+ blocks activities started from a background task (the task runs but the page never appears; logcat shows `Abort background activity starts from 10161`). Grant Termux the *Draw over other apps* appop once from a PC:
+   ```bash
+   adb shell appops set com.termux SYSTEM_ALERT_WINDOW allow
+   adb shell appops set com.termux.api SYSTEM_ALERT_WINDOW allow
+   adb shell appops set com.termux.widget SYSTEM_ALERT_WINDOW allow
+   ```
+   (or on the phone: Settings → Apps → Termux → Advanced → Draw over other apps → Allow). Logcat then confirms: `Background activity start for com.termux allowed because SYSTEM_ALERT_WINDOW permission is granted`.
+4. On the home screen: touch & hold an empty spot → **Widgets** → **Termux:Widget** → drag the shortcut widget out → pick **Echo**.
 
 After that: tap **Echo** on the home screen → the stack starts (if needed) and Jelly opens `http://127.0.0.1:8080` → tap the eyes once for full-screen and say *"Echo, …"*. With Termux:Boot the servers are already running after a reboot, so the tap only opens the UI.
 

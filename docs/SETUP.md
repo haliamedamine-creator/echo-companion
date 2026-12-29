@@ -204,7 +204,13 @@ bash ~/ai/companion/scripts/install-phone-shortcuts.sh
 
 It creates the Termux:Widget shortcuts `~/.shortcuts/tasks/Echo` (runs `launch.sh`) and `~/.shortcuts/tasks/Echo Stop` (runs `stop.sh`), the Termux:Boot script `~/.termux/boot/00-companion.sh` (starts the stack ~8 s after boot), and sets `allow-external-apps = true` in `~/.termux/termux.properties` (then `termux-reload-settings`).
 3. Open the Termux:Boot app once so Android registers its boot receiver.
-4. On the home screen: touch & hold → **Widgets** → **Termux:Widget** → drag the shortcut widget → choose **Echo**.
+4. **Grant "Draw over other apps" to Termux** (required: the widget task runs in the background and Android 10+ otherwise aborts its attempt to open the browser — the task executes but nothing appears):
+   ```bash
+   adb shell appops set com.termux SYSTEM_ALERT_WINDOW allow
+   adb shell appops set com.termux.api SYSTEM_ALERT_WINDOW allow
+   adb shell appops set com.termux.widget SYSTEM_ALERT_WINDOW allow
+   ```
+5. On the home screen: touch & hold → **Widgets** → **Termux:Widget** → drag the shortcut widget → choose **Echo**.
 
 Tap **Echo** → the stack starts if needed and Jelly opens the eyes UI → tap the eyes once for full-screen. Keep the phone on USB/mains power with `stay_on_while_plugged_in 7`.
 

@@ -96,6 +96,7 @@ Full installation instructions: **[docs/SETUP.md](docs/SETUP.md)** · Device ben
 echo-companion/
 ├── server.py            # stdlib asyncio HTTP + WebSocket daemon (127.0.0.1:8080): ear loop, wake word, fast router, API
 ├── start.sh / stop.sh   # start/stop the stack (llama-server on :8081 + server.py on :8080)
+├── launch.sh            # one-tap launcher for the Termux:Widget shortcut (start if needed + open the eyes UI)
 ├── static/index.html    # #000000 OLED eyes UI (Canvas) + WS client + content card
 ├── tools/
 │   ├── audio.py         # recording, OggStreamReader, VAD features, whisper, piper TTS + chime
@@ -139,6 +140,22 @@ bash ~/ai/companion/start.sh      # starts llama-server (:8081, if down) + compa
 bash ~/ai/companion/stop.sh       # stop everything
 tail -f ~/ai/companion/logs/server.log
 ```
+
+### One tap on the phone
+
+For day-to-day use there is a one-tap launcher: `launch.sh` starts the stack only if it is not already answering, waits for the API and opens the eyes page in the browser. Cold start (stopped → eyes on screen) measured **8 s**; warm start **1 s**.
+
+One-time setup (already done on the reference phone; reproducible with `scripts/install-phone-shortcuts.sh`):
+
+1. Install **Termux:Widget** and **Termux:Boot** from F-Droid (same shared user as Termux).
+2. Run `bash ~/ai/companion/scripts/install-phone-shortcuts.sh` — it creates:
+   - `~/.shortcuts/tasks/Echo` → runs `launch.sh` (start + open UI)
+   - `~/.shortcuts/tasks/Echo Stop` → runs `stop.sh`
+   - `~/.termux/boot/00-companion.sh` → starts the stack ~8 s after boot (Termux:Boot)
+   - `allow-external-apps = true` in `~/.termux/termux.properties`
+3. On the home screen: touch & hold an empty spot → **Widgets** → **Termux:Widget** → drag the shortcut widget out → pick **Echo**.
+
+After that: tap **Echo** on the home screen → the stack starts (if needed) and Jelly opens `http://127.0.0.1:8080` → tap the eyes once for full-screen and say *"Echo, …"*. With Termux:Boot the servers are already running after a reboot, so the tap only opens the UI.
 
 Then just talk:
 

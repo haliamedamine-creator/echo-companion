@@ -1,0 +1,24 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Echo Companion — one-tap launcher (used by the Termux:Widget shortcut "Echo").
+# Starts llama-server + companion server if they aren't running, waits for the
+# API, then opens the eyes UI (http://127.0.0.1:8080) in the default browser.
+COMP="$HOME/ai/companion"
+LOGS="$COMP/logs"
+mkdir -p "$LOGS"
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock 2>/dev/null
+
+# 1) start the stack only if the companion API is not answering
+if ! curl -fs -m 2 http://127.0.0.1:8080/api/health >/dev/null 2>&1; then
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] launch: starting stack" >> "$LOGS/launch.log"
+  bash "$COMP/start.sh" >> "$LOGS/launch.log" 2>&1
+fi
+
+# 2) wait until the UI is actually reachable (max ~15 s)
+for i in $(seq 1 30); do
+  curl -fs -m 1 http://127.0.0.1:8080/api/health >/dev/null 2>&1 && break
+  sleep 0.5
+done
+
+# 3) open the eyes UI in the default browser (LineageOS Jelly)
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] launch: opening UI" >> "$LOGS/launch.log"
+termux-open-url "http://127.0.0.1:8080" >/dev/null 2>&1

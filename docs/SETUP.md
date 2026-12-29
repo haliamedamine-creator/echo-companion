@@ -191,20 +191,22 @@ adb shell cmd media_session volume --stream 3 --set 15            # louder speak
 
 To control/inspect from a PC over USB: `adb forward tcp:18080 tcp:8080` then `http://127.0.0.1:18080/api/status`.
 
-## 9. Autostart on boot (optional)
+## 9. One-tap launcher + autostart on boot
 
-Install **Termux:Boot** from F-Droid, open it once, then create `~/.termux/boot/00-companion.sh`:
+`launch.sh` in the repo root starts llama-server + companion only if the API is not already answering, waits for it and opens `http://127.0.0.1:8080` in the default browser (cold start ~8 s, warm ~1 s).
 
-```sh
-#!/data/data/com.termux/files/usr/bin/sh
-termux-wake-lock
-sleep 8
-bash /data/data/com.termux/files/home/ai/companion/start.sh >> /data/data/com.termux/files/home/ai/companion/logs/boot.log 2>&1
-sleep 2
-termux-open-url http://127.0.0.1:8080
+1. Install **Termux:Widget** and **Termux:Boot** from F-Droid (they share the Termux shared user when installed from the same source as Termux).
+2. Run the setup script in Termux:
+
+```bash
+bash ~/ai/companion/scripts/install-phone-shortcuts.sh
 ```
 
-`chmod +x ~/.termux/boot/00-companion.sh`. Keep the phone on USB/mains power with `stay_on_while_plugged_in 7`.
+It creates the Termux:Widget shortcuts `~/.shortcuts/tasks/Echo` (runs `launch.sh`) and `~/.shortcuts/tasks/Echo Stop` (runs `stop.sh`), the Termux:Boot script `~/.termux/boot/00-companion.sh` (starts the stack ~8 s after boot), and sets `allow-external-apps = true` in `~/.termux/termux.properties` (then `termux-reload-settings`).
+3. Open the Termux:Boot app once so Android registers its boot receiver.
+4. On the home screen: touch & hold → **Widgets** → **Termux:Widget** → drag the shortcut widget → choose **Echo**.
+
+Tap **Echo** → the stack starts if needed and Jelly opens the eyes UI → tap the eyes once for full-screen. Keep the phone on USB/mains power with `stay_on_while_plugged_in 7`.
 
 ## 10. Troubleshooting
 

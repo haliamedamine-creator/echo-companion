@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime artifacts (logs, scratch audio, camera captures, pid files)
+logs/
+tmp/
+captures/
+*.log
+*.pid
+
+# Models & binaries — download separately, see docs/SETUP.md
+models/
+*.gguf
+*.onnx
+*.bin
+
+# Audio scratch
+*.wav
+*.ogg
+*.m4a
+*.f32
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

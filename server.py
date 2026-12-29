@@ -1,0 +1,1304 @@
+#!/usr/bin/env python3
+"""AI Companion server — stdlib-only HTTP + WebSocket daemon for Termux (Python 3.14).
+
+Listens on http://127.0.0.1:8080 and talks to llama-server on http://127.0.0.1:8081.
+
+Pages / static:
+  GET  /                      full-screen OLED eyes UI (static/index.html)
+  GET  /static/*              static assets
+  GET  /captures/<file>       camera captures
+  GET  /ws                    WebSocket (state broadcasts, show_card, transcript)
+
+REST:
+  GET  /api/health            {"ok": true, ...}
+  GET  /api/status            state, online, battery, wifi, llama health, clients, last turn
+  GET  /api/battery           termux-battery-status
+  GET  /api/net               connectivity + wifi info
+  GET  /api/last_turn         last pipeline turn summary (tools used, reply, online)
+  POST /api/text              {"text": "...", "speak": true}  -> run a chat turn
+  POST /api/listen            -> record mic for LISTEN_SECONDS, transcribe, run a voice turn
+  POST /api/card              {"title","text","image_url","duration_s"} -> broadcast show_card
+  POST /api/hide_card         -> broadcast hide_card
+  POST /api/state             {"state": "idle|listening|thinking|speaking"} -> broadcast state
+  POST /api/say               {"text": "..."} -> speak text (TTS) only
+  POST /api/search            {"query": "...", "want_image": false} -> raw search result
+
+State machine: idle -> listening -> thinking -> speaking -> idle
+Tool-calling loop against llama-server: camera_capture, web_search, show_card
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+COMP_DIR = Path(__file__).resolve().parent
+if str(COMP_DIR) not in sys.path:
+    sys.path.insert(0, str(COMP_DIR))
+
+from tools import audio, camera, search  # noqa: E402
+
+# ----------------------------------------------------------------------------
+# Config
+# ----------------------------------------------------------------------------
+HOST = os.environ.get("COMPANION_HOST", "127.0.0.1")
+PORT = int(os.environ.get("COMPANION_PORT", "8080"))
+LLAMA_URL = os.environ.get("COMPANION_LLAMA_URL", "http://127.0.0.1:8081").rstrip("/")
+LISTEN_SECONDS = float(os.environ.get("COMPANION_LISTEN_SECONDS", "5"))
+VISION_MAX_DIM = int(os.environ.get("COMPANION_VISION_MAX_DIM", "448"))
+# Camera ids on this S9+ (Termux): 1 = front (faces the user), 0 = rear.
+# The companion is desk-facing, so the front camera is the default; the rear
+# camera is only used when the user explicitly asks for it.
+FRONT_CAMERA_ID = int(os.environ.get("COMPANION_FRONT_CAMERA_ID", "1"))
+REAR_CAMERA_ID = int(os.environ.get("COMPANION_REAR_CAMERA_ID", "0"))
+VISION_CAMERA_ID = int(os.environ.get("COMPANION_VISION_CAMERA_ID", str(FRONT_CAMERA_ID)))
+
+# Hands-free "ear": one continuous Ogg/Opus recording (readable while it grows),
+# classified per 0.25 s window (rms + hf_ratio) so speech is captured gap-free.
+# Room noise floor ~30-180 RMS; speech ~500-7000+ RMS with hf_ratio 0.4-0.8.
+VAD_ENABLED = os.environ.get("COMPANION_VAD", "1").strip().lower() not in ("0", "off", "false", "no")
+VAD_RMS = float(os.environ.get("COMPANION_VAD_RMS", "350"))            # speech threshold (0.25 s window RMS)
+VAD_HF = float(os.environ.get("COMPANION_VAD_HF", "0.22"))             # min hf_ratio (rejects rumble/thumps)
+VAD_END_SILENCE = float(os.environ.get("COMPANION_VAD_END_SILENCE", "0.9"))  # trailing silence that ends an utterance
+VAD_MAX_UTTER = float(os.environ.get("COMPANION_VAD_MAX_UTTER", "12"))       # hard cap on one utterance
+VAD_ROTATE_S = float(os.environ.get("COMPANION_VAD_ROTATE", "300"))          # rotate idle stream file every N s
+VAD_COOLDOWN = float(os.environ.get("COMPANION_VAD_COOLDOWN", "1.6"))        # pause after the companion spoke
+
+# Wake word ("Echo"): every VAD utterance is first checked with a fast whisper
+# tiny.en pass; only utterances containing the name start a turn. Say
+# "Echo, <question>" in one breath, or just "Echo" -> chime + listening window
+# during which the next sentence is the command. Set COMPANION_WAKE_WORD= (empty)
+# to disable the wake word and react to any speech again; comma-separated names
+# are accepted as aliases.
+WAKE_NAMES = [n.strip().lower() for n in os.environ.get("COMPANION_WAKE_WORD", "echo").split(",") if n.strip()]
+WAKE_WINDOW_S = float(os.environ.get("COMPANION_WAKE_WINDOW_S", "10"))       # how long to wait for the command after the name
+WAKE_CHIME = os.environ.get("COMPANION_WAKE_CHIME", "1").strip().lower() not in ("0", "off", "false", "no")
+
+STATIC_DIR = COMP_DIR / "static"
+CAPTURES_DIR = COMP_DIR / "captures"
+LOGS_DIR = COMP_DIR / "logs"
+for _d in (STATIC_DIR, CAPTURES_DIR, LOGS_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+VALID_STATES = ("idle", "listening", "thinking", "speaking")
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "camera_capture",
+            "description": "Take a photo and describe what the camera sees. Call this whenever the user asks what you see, asks you to look, or mentions their appearance or surroundings - you CAN see through this tool, never say you have no camera. It uses the front camera facing the user by default; set camera to rear only when the user asks for the rear/back camera.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "What to look for in the photo"},
+                    "camera": {
+                        "type": "string",
+                        "enum": ["front", "rear"],
+                        "description": "front = default camera facing the user; rear = only when the user explicitly asks for the rear/back camera",
+                    },
+                },
+                "required": ["question"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web for current information: news, weather, prices, sports, recent events, or facts you are unsure about.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Short search query"},
+                    "want_image": {"type": "boolean", "description": "Also find an image"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "show_card",
+            "description": "Show a card on screen (eyes shrink to a corner) for search results, pictures, or longer answers.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short title"},
+                    "text": {"type": "string", "description": "Body text"},
+                    "image_url": {"type": "string", "description": "Optional image URL"},
+                    "duration_s": {"type": "number", "description": "Seconds visible (default 14)"},
+                },
+                "required": ["title", "text"],
+            },
+        },
+    },
+]
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+# ----------------------------------------------------------------------------
+# Simple TTL caches for termux-api status calls
+# ----------------------------------------------------------------------------
+_status_cache: dict = {}
+
+
+def _cached(key: str, ttl: float, fn):
+    now = time.time()
+    item = _status_cache.get(key)
+    if item and now - item[0] < ttl:
+        return item[1]
+    try:
+        val = fn()
+    except Exception as e:
+        val = {"error": str(e)}
+    _status_cache[key] = (now, val)
+    return val
+
+
+def _termux_json(cmd: list[str], timeout: float = 8.0):
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=timeout)
+    return json.loads(r.stdout)
+
+
+def get_battery():
+    def fetch():
+        d = _termux_json(["termux-battery-status"], timeout=8)
+        if isinstance(d, dict):
+            return {
+                "percentage": d.get("percentage"),
+                "status": d.get("status"),
+                "plugged": d.get("plugged"),
+                "temperature": d.get("temperature"),
+                "health": d.get("health"),
+            }
+        return {}
+    return _cached("battery", 10.0, fetch)
+
+
+def get_wifi():
+    def fetch():
+        d = _termux_json(["termux-wifi-connectioninfo"], timeout=6)
+        if isinstance(d, dict):
+            return {k: d.get(k) for k in ("ssid", "ip", "rssi", "link_speed_mbps", "frequency_mhz")}
+        return None
+    return _cached("wifi", 15.0, fetch)
+
+
+def llama_health():
+    def fetch():
+        try:
+            req = urllib.request.Request(LLAMA_URL + "/health")
+            with urllib.request.urlopen(req, timeout=2.0) as r:
+                d = json.loads(r.read().decode("utf-8", "replace"))
+                return bool(isinstance(d, dict) and str(d.get("status", "")).lower() == "ok")
+        except Exception:
+            return False
+    return _cached("llama_health", 5.0, fetch)
+
+
+# ----------------------------------------------------------------------------
+# llama-server clients (OpenAI-compatible)
+# ----------------------------------------------------------------------------
+def _post_llama(path: str, payload: dict, timeout: float = 300.0) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        LLAMA_URL + path, data=data, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")[:500]
+        return {"error": f"HTTP {e.code}: {body}"}
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def llama_chat(messages, tools=None, max_tokens: int = 300, temperature: float = 0.6, timeout: float = 300.0) -> dict:
+    payload = {
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": False,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    return _post_llama("/v1/chat/completions", payload, timeout=timeout)
+
+
+def llama_vision(data_uri: str, question: str, max_tokens: int = 200, temperature: float = 0.3, timeout: float = 360.0) -> str:
+    payload = {
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are the eyes and voice of a friendly AI companion. "
+                    "Answer in 1 to 3 short, natural spoken sentences. Be direct and concrete, no markdown, no lists."
+                ),
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": question},
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                ],
+            },
+        ],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": False,
+    }
+    resp = _post_llama("/v1/chat/completions", payload, timeout=timeout)
+    if resp.get("error"):
+        raise RuntimeError(resp["error"])
+    try:
+        msg = resp["choices"][0]["message"]
+        text = (msg.get("content") or "").strip()
+    except Exception:
+        text = ""
+    if not text:
+        raise RuntimeError("empty vision response")
+    return text
+
+
+# ----------------------------------------------------------------------------
+# Text helpers
+# ----------------------------------------------------------------------------
+_THINK_RE = re.compile(r"<think>.*?</think>", flags=re.S | re.I)
+
+
+def clean_reply(text: str) -> str:
+    text = _THINK_RE.sub("", text or "")
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"[*_`#]+", "", text)
+    text = re.sub(r"^\s*(assistant|companion)\s*:\s*", "", text, flags=re.I)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text.strip('"')
+
+
+def _norm_word(w: str) -> str:
+    w = w.lower().strip(".,!?;:\"'()[]{}")
+    if w.endswith("'s"):
+        w = w[:-2]
+    return w
+
+
+_WAKE_FILLERS = {"hey", "hi", "ok", "okay", "yo", "oh", "um", "uh", "hello", "hay", "eh", "ey"}
+
+
+def _edit_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if len(a) < len(b):
+        a, b = b, a
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _wake_word_match(word: str, names: list[str]) -> bool:
+    if not word:
+        return False
+    for n in names:
+        if word == n:
+            return True
+        # fuzzy: "ecko"/"ecco"/"eko" match "echo"; "each" does not (distance 3/4)
+        if len(word) >= 3 and len(n) >= 3 and (1.0 - _edit_distance(word, n) / max(len(word), len(n))) >= 0.7:
+            return True
+    return False
+
+
+def find_wake(text: str, names: list[str]) -> tuple[bool, str]:
+    """Look for a wake name at the start of `text`.
+
+    Returns (matched, remainder) where remainder is the text after the name:
+    "Echo, what's the weather?" -> (True, "what's the weather?"); "Hey Echo." ->
+    (True, ""). The name must be the first word, or the second word after a filler
+    ("hey", "ok", "yo", ...). Matching is exact plus an edit-distance similarity of
+    >= 0.7 (so "ecko"/"ecco"/"eko" match "echo", while "each" and "gecko" do not).
+    """
+    if not text or not names:
+        return False, ""
+    raw_words = text.strip().split()
+    for i, raw in enumerate(raw_words[:2]):
+        w = _norm_word(raw)
+        if not _wake_word_match(w, names):
+            continue
+        if i == 1 and _norm_word(raw_words[0]) not in _WAKE_FILLERS:
+            continue
+        rem = " ".join(raw_words[i + 1:]).strip()
+        rem = re.sub(r"^[\s,.;:!?\-–—]+", "", rem)
+        return True, rem
+    return False, ""
+
+
+# ----------------------------------------------------------------------------
+# WebSocket connection wrapper
+# ----------------------------------------------------------------------------
+class WSConn:
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self.reader = reader
+        self.writer = writer
+        self.alive = True
+
+    async def send_frame(self, opcode: int, payload: bytes) -> None:
+        if not self.alive:
+            return
+        n = len(payload)
+        hdr = bytes([0x80 | opcode])
+        if n < 126:
+            hdr += bytes([n])
+        elif n < 65536:
+            hdr += bytes([126]) + struct.pack("!H", n)
+        else:
+            hdr += bytes([127]) + struct.pack("!Q", n)
+        try:
+            self.writer.write(hdr + payload)
+            await self.writer.drain()
+        except Exception:
+            self.alive = False
+
+    async def send_json(self, obj: dict) -> None:
+        await self.send_frame(0x1, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+
+async def read_ws_frame(reader: asyncio.StreamReader):
+    """Returns (opcode, payload) or None on EOF."""
+    try:
+        hdr = await reader.readexactly(2)
+    except (asyncio.IncompleteReadError, ConnectionError):
+        return None
+    b1, b2 = hdr[0], hdr[1]
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    ln = b2 & 0x7F
+    try:
+        if ln == 126:
+            ln = struct.unpack("!H", await reader.readexactly(2))[0]
+        elif ln == 127:
+            ln = struct.unpack("!Q", await reader.readexactly(8))[0]
+        if ln > 8 * 1024 * 1024:
+            return None
+        mask = await reader.readexactly(4) if masked else b"\x00\x00\x00\x00"
+        data = await reader.readexactly(ln) if ln else b""
+    except (asyncio.IncompleteReadError, ConnectionError):
+        return None
+    if masked and ln:
+        data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+    return opcode, data
+
+
+# ----------------------------------------------------------------------------
+# Companion core
+# ----------------------------------------------------------------------------
+class Companion:
+    def __init__(self):
+        self.state = "idle"
+        self.clients: list[WSConn] = []
+        self.busy = False
+        self.history: list[dict] = []
+        self.current_card: dict | None = None
+        self._card_task: asyncio.Task | None = None
+        self._card_seq = 0
+        self.last_turn: dict = {}
+        # hands-free ear state
+        self.ear_enabled: bool = VAD_ENABLED
+        self.ear_guard_until: float = 0.0
+        self.ear_last_score: float = 0.0
+        self.ear_checks: int = 0
+        self.ear_triggers: int = 0
+        self.ear_last_error: str | None = None
+        # wake word state ("Echo")
+        self.wake_names: list[str] = list(WAKE_NAMES)
+        self.wake_until: float = 0.0
+        self.wake_hits: int = 0
+        self.ear_last_ignored: str = ""
+
+    # ---- websocket plumbing ----
+    async def add_ws(self, conn: WSConn) -> None:
+        self.clients.append(conn)
+        log(f"ws connect ({len(self.clients)} clients)")
+        await conn.send_json({"type": "state", "state": self.state})
+        if self.current_card:
+            await conn.send_json(self.current_card)
+
+    def remove_ws(self, conn: WSConn) -> None:
+        if conn in self.clients:
+            self.clients.remove(conn)
+        log(f"ws disconnect ({len(self.clients)} clients)")
+
+    async def broadcast(self, obj: dict) -> None:
+        for c in list(self.clients):
+            if not c.alive:
+                self.clients.remove(c)
+                continue
+            await c.send_json(obj)
+
+    async def on_ws_message(self, conn: WSConn, msg: dict) -> None:
+        mtype = msg.get("type")
+        if mtype == "ping":
+            await conn.send_json({"type": "pong"})
+        elif mtype == "hello":
+            await conn.send_json({"type": "state", "state": self.state})
+            if self.current_card:
+                await conn.send_json(self.current_card)
+        elif mtype == "tap":
+            if self.current_card:
+                await self.hide_card()
+            else:
+                self.trigger_listen()
+        elif mtype == "card_dismissed":
+            await self.hide_card()
+        elif mtype == "listen":
+            self.trigger_listen()
+
+    # ---- state / card ----
+    async def set_state(self, state: str) -> None:
+        if state not in VALID_STATES or state == self.state:
+            return
+        old = self.state
+        self.state = state
+        if state == "idle":
+            # keep the ear quiet briefly after audio ends so we never react to
+            # our own voice / the tail of the user's utterance
+            self.ear_guard_until = time.time() + (VAD_COOLDOWN if old == "speaking" else 0.8)
+        log(f"state {old} -> {state}")
+        await self.broadcast({"type": "state", "state": state})
+
+    async def show_card(self, title: str, text: str, image_url: str | None = None, duration_s: float = 14.0) -> None:
+        try:
+            duration_s = float(duration_s)
+        except Exception:
+            duration_s = 14.0
+        duration_s = max(2.0, min(120.0, duration_s))
+        self._card_seq += 1
+        seq = self._card_seq
+        card = {
+            "type": "show_card",
+            "title": (title or "Info")[:120],
+            "text": text or "",
+            "image_url": image_url or None,
+            "duration_s": duration_s,
+        }
+        self.current_card = card
+        log(f"show_card seq={seq} title={card['title']!r} duration={duration_s}s image={bool(image_url)}")
+        await self.broadcast(card)
+        if self._card_task:
+            self._card_task.cancel()
+
+        async def auto_hide():
+            try:
+                await asyncio.sleep(duration_s)
+                if self.current_card and self._card_seq == seq:
+                    log(f"card auto-hide seq={seq}")
+                    self.current_card = None
+                    await self.broadcast({"type": "hide_card"})
+            except asyncio.CancelledError:
+                pass
+
+        self._card_task = asyncio.create_task(auto_hide())
+
+    async def hide_card(self) -> None:
+        if self._card_task:
+            self._card_task.cancel()
+            self._card_task = None
+        if self.current_card:
+            self.current_card = None
+            log("hide_card")
+            await self.broadcast({"type": "hide_card"})
+
+    # ---- triggers ----
+    def trigger_listen(self, pre_roll: Path | None = None, audio_wav: Path | None = None) -> bool:
+        async def run():
+            await self._run_turn(text=None, speak=True, source="voice", pre_roll=pre_roll, audio_wav=audio_wav)
+        return self._spawn(run)
+
+    def trigger_text(self, text: str, speak: bool = True) -> bool:
+        async def run():
+            await self._run_turn(text=text, speak=speak, source="text")
+        return self._spawn(run)
+
+    def trigger_say(self, text: str) -> bool:
+        async def run():
+            await self.set_state("speaking")
+            res = await asyncio.to_thread(audio.say, text)
+            log(f"say: {res}")
+            await self.set_state("idle")
+        return self._spawn(run)
+
+    # ---- hands-free ear (continuous Ogg/Opus stream) ----
+    async def ear_loop(self) -> None:
+        """Always-on voice activity detection while idle.
+
+        One continuous Ogg/Opus recording is started (termux-microphone-record -e opus);
+        Ogg pages are readable while the file is still growing, so new audio is
+        decoded in small chunks and classified per 0.25 s window (rms >= VAD_RMS and
+        hf_ratio >= VAD_HF). When speech starts, state -> listening and the SAME
+        recording keeps running until VAD_END_SILENCE seconds of silence; the complete
+        utterance is then sliced out of the PCM buffer and transcribed by whisper.
+        No clip splice -> no words lost. The recorder is stopped during thinking /
+        speaking (no self-echo) and restarted after the cooldown.
+        """
+        if not self.ear_enabled:
+            log("ear: hands-free listening disabled")
+            return
+        log(
+            f"ear: streaming hands-free listening ON (rms>={VAD_RMS:.0f}, hf>={VAD_HF}, "
+            f"end-silence={VAD_END_SILENCE}s, max-utter={VAD_MAX_UTTER}s, cooldown={VAD_COOLDOWN}s, "
+            f"wake={self.wake_names or 'OFF (any speech)'})"
+        )
+        await asyncio.sleep(1.5)
+        SR = 16000
+        WIN = 4000  # 0.25 s
+        thr = VAD_RMS
+        while True:
+            loop_start = time.time()
+            try:
+                # idle = normal (wake-gated) listening; "listening" with an open wake
+                # window = capture the next utterance as the command
+                window_open = bool(self.state == "listening" and self.wake_names and time.time() < self.wake_until)
+                if (not self.ear_enabled) or self.busy or (self.state != "idle" and not window_open) or time.time() < self.ear_guard_until:
+                    await asyncio.sleep(0.2)
+                    continue
+            except asyncio.CancelledError:
+                raise
+            stream_path = audio.SHARED_TMP / f"live_{int(time.time() * 1000)}.ogg"
+            try:
+                await asyncio.to_thread(audio.start_stream_recording, stream_path)
+                reader = audio.OggStreamReader(stream_path)
+            except Exception as e:
+                self.ear_last_error = f"{type(e).__name__}: {e}"
+                log(f"ear: stream start error: {self.ear_last_error}")
+                await asyncio.sleep(2.5)
+                continue
+            self.ear_last_error = None
+            stream_t0 = time.time()
+            analyzed = 0
+            run_qual = 0
+            run_start = 0
+            uttering = False
+            utter_start = 0
+            last_end = 0
+            if self.state == "listening" and self.wake_names:
+                # stream restarted for a wake listening window: give the full window
+                self.wake_until = max(self.wake_until, time.time() + WAKE_WINDOW_S)
+            try:
+                while True:
+                    if not self.ear_enabled:
+                        break
+                    if self.busy or self.state not in ("idle", "listening"):
+                        break  # a turn started elsewhere (tap / HTTP) - free the mic
+                    if self.state == "listening" and self.wake_names and self.wake_until and time.time() > self.wake_until and not uttering:
+                        self.wake_until = 0.0
+                        log("ear: listening window expired -> idle")
+                        await self.set_state("idle")
+                    await asyncio.sleep(0.30)
+                    await asyncio.to_thread(reader.poll)
+                    self.ear_checks += 1
+                    total = len(reader.pcm)
+                    while total - analyzed >= WIN:
+                        seg = reader.pcm[analyzed:analyzed + WIN]
+                        rms, hf = audio.pcm_window_features(seg)
+                        q = (rms >= thr and hf >= VAD_HF)
+                        w_start = analyzed
+                        w_end = analyzed + WIN
+                        analyzed += WIN
+                        self.ear_last_score = round(rms, 1)
+                        if q:
+                            if run_qual == 0:
+                                run_start = w_start
+                            run_qual += 1
+                        else:
+                            run_qual = 0
+                        if not uttering:
+                            # onset: 3 consecutive speech windows, or 2 if clearly loud.
+                            # (The stream keeps recording, so waiting one more window
+                            # costs no audio - utter_start is still set to run_start-0.2s -
+                            # and it filters single-window bumps/clicks.)
+                            if q and (run_qual >= 3 or (run_qual >= 2 and rms >= thr * 2.5)):
+                                uttering = True
+                                utter_start = max(0, run_start - int(0.20 * SR))
+                                last_end = w_end
+                                self.ear_triggers += 1
+                                if self.wake_names and self.state == "idle":
+                                    # wake mode: keep the eyes idle while capturing; the
+                                    # state only changes if the name is heard
+                                    log(f"ear: speech detected (rms={rms:.0f}, hf={hf:.2f}) -> capturing")
+                                else:
+                                    log(f"ear: speech detected (rms={rms:.0f}, hf={hf:.2f}) -> listening")
+                                    if not self.wake_names:
+                                        await self.set_state("listening")
+                        elif q:
+                            last_end = w_end
+                    if uttering:
+                        silence_s = (total - last_end) / SR
+                        dur_s = (total - utter_start) / SR
+                        if silence_s >= VAD_END_SILENCE or dur_s >= VAD_MAX_UTTER:
+                            stop_at = min(len(reader.pcm), last_end + int(0.30 * SR))
+                            chunk = reader.pcm[utter_start:stop_at]
+                            wav = audio.LOCAL_TMP / f"utt_{int(time.time() * 1000)}.wav"
+                            audio.write_wav(chunk, wav)
+                            in_window = bool(self.wake_names and self.state == "listening" and self.wake_until and time.time() <= self.wake_until + 0.5)
+                            if (not self.wake_names) or in_window:
+                                # command utterance: any speech when wake is disabled, or the
+                                # sentence following a wake-word-only "Echo"
+                                self.wake_until = 0.0
+                                log(f"ear: utterance captured {len(chunk) / SR:.2f}s (silence {silence_s:.2f}s) -> command turn")
+                                await asyncio.to_thread(audio.stop_recording)
+                                ok = self.trigger_listen(audio_wav=wav)
+                                if not ok:
+                                    try:
+                                        wav.unlink()
+                                    except OSError:
+                                        pass
+                                    await self.set_state("idle")
+                                while self.busy:
+                                    await asyncio.sleep(0.15)
+                                break
+                            # wake-word gate: fast tiny.en transcription of the utterance
+                            try:
+                                quick = await asyncio.to_thread(audio.quick_transcribe, wav)
+                            except Exception as e:
+                                quick = ""
+                                log(f"ear: wake transcribe error: {type(e).__name__}: {e}")
+                            matched, rem = find_wake(quick, self.wake_names)
+                            rem_clean = re.sub(r"[^A-Za-z0-9]", "", rem)
+                            if matched and len(rem_clean) >= 2:
+                                # "Echo, <question>" in one breath -> run the command
+                                log(f"ear: wake word in {quick[:70]!r} -> command turn")
+                                self.wake_until = 0.0
+                                await asyncio.to_thread(audio.stop_recording)
+                                ok = self.trigger_listen(audio_wav=wav)
+                                if not ok:
+                                    try:
+                                        wav.unlink()
+                                    except OSError:
+                                        pass
+                                    await self.set_state("idle")
+                                while self.busy:
+                                    await asyncio.sleep(0.15)
+                                break
+                            if matched:
+                                # "Echo" alone -> chime + listening window; the stream is
+                                # restarted around the chime so it can never be mistaken
+                                # for speech
+                                self.wake_hits += 1
+                                log(f"ear: wake word {quick[:50]!r} -> listening window {WAKE_WINDOW_S:.0f}s")
+                                await asyncio.to_thread(audio.stop_recording)
+                                self.wake_until = time.time() + WAKE_WINDOW_S + 1.0
+                                await self.set_state("listening")
+                                if WAKE_CHIME:
+                                    await asyncio.to_thread(audio.wake_chime)
+                                break
+                            self.ear_last_ignored = quick[:120]
+                            log(f"ear: ignored (no wake word): {quick[:90]!r}")
+                            uttering = False
+                            run_qual = 0
+                            utter_start = 0
+                            last_end = 0
+                            continue
+                    if time.time() - stream_t0 > VAD_ROTATE_S:
+                        log("ear: rotating idle stream")
+                        break
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.ear_last_error = f"{type(e).__name__}: {e}"
+                log(f"ear loop error: {self.ear_last_error}")
+            finally:
+                # Only stop the recorder if no turn owns the mic right now: a
+                # tap-triggered turn stops the stream itself and then records its
+                # own 5 s clip - stopping here would abort that recording.
+                if not self.busy:
+                    try:
+                        await asyncio.to_thread(audio.stop_recording)
+                    except Exception:
+                        pass
+                try:
+                    stream_path.unlink()
+                except OSError:
+                    pass
+            if self.ear_checks % 120 == 1:
+                await asyncio.to_thread(audio.cleanup_tmp)
+            await asyncio.sleep(0.3)
+            if time.time() - loop_start < 1.0:
+                await asyncio.sleep(0.2)
+
+    def _spawn(self, coro_factory) -> bool:
+        if self.busy:
+            log("busy - trigger ignored")
+            return False
+        self.busy = True
+
+        async def runner():
+            try:
+                await coro_factory()
+            except Exception as e:
+                log(f"turn error: {type(e).__name__}: {e}")
+                if self.last_turn:
+                    self.last_turn["status"] = "error"
+                    self.last_turn["error"] = f"{type(e).__name__}: {e}"
+                try:
+                    await self.set_state("idle")
+                except Exception:
+                    pass
+            finally:
+                self.busy = False
+                self.ear_guard_until = max(self.ear_guard_until, time.time() + 0.8)
+
+        asyncio.create_task(runner())
+        return True
+
+    # ---- system prompt ----
+    def _system_prompt(self, online: bool) -> str:
+        # IMPORTANT: keep this prompt byte-identical between turns so llama-server can
+        # reuse the KV prefix (system + tools) and skip re-prefilling ~500 tokens.
+        # Date/time and network status go into the user message instead.
+        name = self.wake_names[0].capitalize() if self.wake_names else "Companion"
+        return (
+            f"You are {name}, a warm, concise AI companion on a phone, with eyes (the camera) and internet access. "
+            "Reply in 1-3 short spoken sentences: plain text, no markdown, no lists, no emojis. "
+            "Tools: call camera_capture whenever the user asks what you see, asks you to look, or mentions their appearance or surroundings; "
+            "never say you cannot see or have no camera. The front camera faces the user and is used by default; "
+            "pass camera='rear' only when the user explicitly asks for the rear or back camera. "
+            "Call web_search for news, weather, prices, sports, recent events or facts you are unsure about, and base your answer on the results; never invent live data. "
+            "Call show_card to display results, images or longer answers. "
+            "Current date, time and network status are given at the start of each user message. "
+            "If the network is OFFLINE, answer from your own knowledge and say you are offline."
+        )
+
+    # ---- pipeline ----
+    async def _run_turn(self, text: str | None, speak: bool = True, source: str = "text", pre_roll: Path | None = None, audio_wav: Path | None = None) -> None:
+        turn = {"id": int(time.time() * 1000), "started": time.time(), "source": source, "input": text, "tools": [], "online": None, "reply": None, "status": "running"}
+        self.last_turn = turn
+
+        if text is None:
+            await self.set_state("listening")
+            try:
+                if audio_wav is not None:
+                    log(f"transcribing captured utterance {Path(audio_wav).name} ...")
+                    res = await asyncio.to_thread(audio.transcribe, audio_wav)
+                elif pre_roll is not None:
+                    log(f"listening {LISTEN_SECONDS}s ...")
+                    res = await asyncio.to_thread(audio.listen, LISTEN_SECONDS, pre_roll, VAD_POST)
+                else:
+                    log(f"listening {LISTEN_SECONDS}s ...")
+                    await asyncio.to_thread(audio.stop_recording)  # free mic if the live stream is active
+                    res = await asyncio.to_thread(audio.listen, LISTEN_SECONDS)
+            except Exception as e:
+                log(f"listen error: {e}")
+                turn["status"] = "listen_error"
+                turn["error"] = str(e)
+                await self.broadcast({"type": "transcript", "role": "user", "text": "", "note": "microphone error"})
+                await self.set_state("idle")
+                return
+            text = (res.get("text") or "").strip()
+            turn["stt_seconds"] = res.get("seconds")
+            log(f"heard: {text!r}")
+            if text and self.wake_names:
+                # voice commands may still start with the wake name ("Echo, ..."): strip it
+                _m, _rem = find_wake(text, self.wake_names)
+                if _m and _rem.strip():
+                    log(f"wake: stripped wake word -> {_rem.strip()!r}")
+                    text = _rem.strip()
+            if not text:
+                turn["status"] = "no_speech"
+                await self.broadcast({"type": "transcript", "role": "user", "text": "", "note": "no speech detected"})
+                await self.set_state("idle")
+                return
+            turn["input"] = text
+
+        await self.broadcast({"type": "transcript", "role": "user", "text": text})
+        await self.set_state("thinking")
+
+        online = await asyncio.to_thread(search.is_online)
+        turn["online"] = online
+        log(f"turn input={text!r} source={source} online={online}")
+
+        stamp = time.strftime("%A %d %B %Y, %H:%M")
+        net_note = "ONLINE" if online else "OFFLINE: no internet - answer from your own knowledge and say you are offline"
+        user_msg = f"[{stamp} | Network: {net_note}]\n{text}"
+        messages = (
+            [{"role": "system", "content": self._system_prompt(online)}]
+            + self.history[-2:]  # only the previous exchange: keeps prompt prefill short
+            + [{"role": "user", "content": user_msg}]
+        )
+
+        final_text = ""
+        card_shown = False
+        search_res = None
+        tools_used: list[str] = []
+
+        for round_i in range(3):
+            resp = await asyncio.to_thread(llama_chat, messages, TOOLS, 240, 0.6)
+            if resp.get("error"):
+                raise RuntimeError(f"llama-server: {resp['error']}")
+            try:
+                msg = resp["choices"][0]["message"]
+            except Exception:
+                raise RuntimeError(f"bad llama response: {str(resp)[:200]}")
+            content = (msg.get("content") or "").strip()
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                final_text = content
+                break
+
+            messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+            done_early = False
+
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                name = fn.get("name") or ""
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except Exception:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                tc_id = tc.get("id") or f"call_{round_i}_{name}"
+                tools_used.append(name)
+                log(f"tool call: {name} {json.dumps(args, ensure_ascii=False)[:200]}")
+
+                if name == "camera_capture":
+                    q = str(args.get("question") or "What is in front of the camera?")
+                    if "user asked" not in q.lower():
+                        q = f"{q} (The user asked: {text})"
+                    cam_arg = str(args.get("camera") or "").strip().lower()
+                    if cam_arg in ("rear", "back", "behind", "0"):
+                        cam_id, cam_label = REAR_CAMERA_ID, "rear"
+                    elif cam_arg in ("front", "selfie", "me", "1"):
+                        cam_id, cam_label = FRONT_CAMERA_ID, "front"
+                    else:
+                        cam_id = VISION_CAMERA_ID
+                        cam_label = "front" if cam_id == FRONT_CAMERA_ID else ("rear" if cam_id == REAR_CAMERA_ID else str(cam_id))
+                    log(f"camera_capture: camera={cam_arg or 'default'} -> {cam_label} (id={cam_id})")
+                    cap = await asyncio.to_thread(camera.capture, VISION_MAX_DIM, cam_id, 5, True)
+                    if not cap.get("ok"):
+                        messages.append({"role": "tool", "tool_call_id": tc_id, "name": name, "content": f"Camera error: {cap.get('error')}"})
+                        continue
+                    try:
+                        vans = await asyncio.to_thread(llama_vision, cap["data_uri"], q, 200, 0.3)
+                    except Exception as e:
+                        messages.append({"role": "tool", "tool_call_id": tc_id, "name": name, "content": f"Vision error: {e}"})
+                        continue
+                    final_text = vans
+                    card_shown = True
+                    turn["vision"] = {"image_url": cap.get("url"), "answer": vans, "camera": cam_label, "camera_id": cam_id}
+                    await self.show_card("What I see", vans, cap.get("url"), 18)
+                    done_early = True
+                    break
+
+                if name == "web_search":
+                    query = str(args.get("query") or text).strip()
+                    want_image = bool(args.get("want_image", True))
+                    res = await asyncio.to_thread(search.web_search, query, 4, want_image)
+                    search_res = res
+                    turn["search"] = {"query": query, "source": res.get("source"), "n": len(res.get("results") or []), "image_url": res.get("image_url")}
+                    messages.append({"role": "tool", "tool_call_id": tc_id, "name": name, "content": search.format_for_llm(res)})
+                    continue
+
+                if name == "show_card":
+                    title = str(args.get("title") or "Info")
+                    ctext = str(args.get("text") or "")
+                    img = args.get("image_url") or None
+                    try:
+                        dur = float(args.get("duration_s") or 14)
+                    except Exception:
+                        dur = 14.0
+                    await self.show_card(title, ctext, str(img) if img else None, dur)
+                    card_shown = True
+                    messages.append({"role": "tool", "tool_call_id": tc_id, "name": name, "content": "Card displayed on screen."})
+                    continue
+
+                messages.append({"role": "tool", "tool_call_id": tc_id, "name": name, "content": f"Unknown tool: {name}"})
+
+            if done_early:
+                break
+
+        final_text = clean_reply(final_text)
+        if not final_text:
+            final_text = "Sorry, I could not come up with an answer."
+
+        # If the model searched the web but didn't call show_card, show the results card automatically.
+        if search_res and not card_shown and search_res.get("online") and search_res.get("results"):
+            bullets = "\n".join(
+                f"• {r.get('title', '')} — {(r.get('snippet') or '')[:150]}" for r in search_res["results"][:3]
+            )
+            await self.show_card(f"Web: {search_res.get('query', '')}", final_text + "\n\n" + bullets, search_res.get("image_url"), 18)
+            card_shown = True
+
+        turn.update(reply=final_text, tools=tools_used, card=card_shown, status="done")
+        log(f"reply: {final_text!r} (tools={tools_used}, card={card_shown})")
+        await self.broadcast({"type": "transcript", "role": "assistant", "text": final_text, "final": True})
+
+        self.history.append({"role": "user", "content": text})
+        self.history.append({"role": "assistant", "content": final_text})
+        self.history = self.history[-8:]
+
+        if speak:
+            await self.set_state("speaking")
+            speech = final_text if len(final_text) <= 600 else final_text[:597] + "…"
+            tts = await asyncio.to_thread(audio.say, speech)
+            turn["tts"] = tts
+            if not tts.get("ok"):
+                log(f"tts failed: {tts}")
+            turn["done"] = time.time()
+
+        await self.set_state("idle")
+
+
+COMP = Companion()
+
+
+# ----------------------------------------------------------------------------
+# HTTP routing
+# ----------------------------------------------------------------------------
+MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+}
+
+
+def _guess_mime(path: Path) -> str:
+    return MIME.get(path.suffix.lower(), "application/octet-stream")
+
+
+def _safe_child(base: Path, rel: str) -> Path | None:
+    try:
+        rel = rel.lstrip("/")
+        p = (base / rel).resolve()
+        base_r = base.resolve()
+        if base_r == p or base_r in p.parents:
+            return p
+    except Exception:
+        pass
+    return None
+
+
+async def _json_reply(obj, status: int = 200):
+    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    return status, "application/json; charset=utf-8", body
+
+
+async def route_http(method: str, path: str, query: str, headers: dict, body: bytes):
+    """Returns (status, content_type, body_bytes)."""
+    if method == "GET":
+        if path in ("/", "/index.html"):
+            f = STATIC_DIR / "index.html"
+            if not f.exists():
+                return 404, "text/plain", b"index.html missing"
+            return 200, "text/html; charset=utf-8", f.read_bytes()
+        if path.startswith("/static/"):
+            f = _safe_child(STATIC_DIR, path[len("/static/"):])
+            if f and f.is_file():
+                return 200, _guess_mime(f), f.read_bytes()
+            return 404, "text/plain", b"not found"
+        if path.startswith("/captures/"):
+            f = _safe_child(CAPTURES_DIR, path[len("/captures/"):])
+            if f and f.is_file():
+                return 200, _guess_mime(f), f.read_bytes()
+            return 404, "text/plain", b"not found"
+        if path == "/favicon.ico":
+            return 204, "image/x-icon", b""
+        if path == "/api/health":
+            return await _json_reply({"ok": True, "state": COMP.state, "clients": len(COMP.clients), "busy": COMP.busy})
+        if path == "/api/status":
+            # termux-api subprocess calls can be slow (or hang when the plugin is
+            # wedged): run them in threads so the HTTP/WS event loop never stalls.
+            online, wifi, battery, llama_ok = await asyncio.gather(
+                asyncio.to_thread(search.is_online),
+                asyncio.to_thread(get_wifi),
+                asyncio.to_thread(get_battery),
+                asyncio.to_thread(llama_health),
+            )
+            return await _json_reply({
+                "ok": True,
+                "state": COMP.state,
+                "busy": COMP.busy,
+                "online": online,
+                "net": {"online": online, "wifi": wifi},
+                "battery": battery,
+                "llama": {"url": LLAMA_URL, "ok": llama_ok},
+                "clients": len(COMP.clients),
+                "card": COMP.current_card is not None,
+                "ear": {"enabled": COMP.ear_enabled, "triggers": COMP.ear_triggers, "last_score": COMP.ear_last_score},
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            })
+        if path == "/api/ear":
+            return await _json_reply({
+                "enabled": COMP.ear_enabled,
+                "mode": "stream",
+                "rms_threshold": VAD_RMS,
+                "hf_threshold": VAD_HF,
+                "end_silence_s": VAD_END_SILENCE,
+                "max_utter_s": VAD_MAX_UTTER,
+                "cooldown_s": VAD_COOLDOWN,
+                "checks": COMP.ear_checks,
+                "triggers": COMP.ear_triggers,
+                "last_score": COMP.ear_last_score,
+                "guard_remaining_s": round(max(0.0, COMP.ear_guard_until - time.time()), 2),
+                "state": COMP.state,
+                "busy": COMP.busy,
+                "last_error": COMP.ear_last_error,
+                "wake_enabled": bool(COMP.wake_names),
+                "wake_names": COMP.wake_names,
+                "wake_window_s": WAKE_WINDOW_S,
+                "wake_hits": COMP.wake_hits,
+                "wake_window_remaining_s": round(max(0.0, COMP.wake_until - time.time()), 2),
+                "last_ignored": COMP.ear_last_ignored,
+            })
+        if path == "/api/wake":
+            return await _json_reply({
+                "enabled": bool(COMP.wake_names),
+                "names": COMP.wake_names,
+                "window_s": WAKE_WINDOW_S,
+                "chime": WAKE_CHIME,
+                "hits": COMP.wake_hits,
+                "window_remaining_s": round(max(0.0, COMP.wake_until - time.time()), 2),
+                "last_ignored": COMP.ear_last_ignored,
+            })
+        if path == "/api/battery":
+            return await _json_reply(await asyncio.to_thread(get_battery))
+        if path == "/api/net":
+            online = await asyncio.to_thread(search.is_online)
+            wifi = await asyncio.to_thread(get_wifi) if online else None
+            return await _json_reply({"online": online, "wifi": wifi})
+        if path == "/api/last_turn":
+            return await _json_reply(COMP.last_turn or {})
+        return 404, "application/json; charset=utf-8", b'{"error":"not found"}'
+
+    if method == "POST":
+        try:
+            data = json.loads(body.decode("utf-8")) if body else {}
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            return await _json_reply({"ok": False, "error": "invalid JSON"}, 400)
+
+        if path == "/api/text":
+            text = str(data.get("text") or "").strip()
+            if not text:
+                return await _json_reply({"ok": False, "error": "text required"}, 400)
+            speak = bool(data.get("speak", True))
+            accepted = COMP.trigger_text(text, speak=speak)
+            return await _json_reply({"ok": accepted, "busy": not accepted, "state": COMP.state}, 200 if accepted else 409)
+
+        if path == "/api/listen":
+            accepted = COMP.trigger_listen()
+            return await _json_reply({"ok": accepted, "busy": not accepted, "state": COMP.state, "listen_seconds": LISTEN_SECONDS}, 200 if accepted else 409)
+
+        if path == "/api/card":
+            title = str(data.get("title") or "Info")
+            text = str(data.get("text") or "")
+            image_url = data.get("image_url") or None
+            try:
+                dur = float(data.get("duration_s") or 14)
+            except Exception:
+                dur = 14.0
+            await COMP.show_card(title, text, str(image_url) if image_url else None, dur)
+            return await _json_reply({"ok": True, "shown": True, "duration_s": max(2.0, min(120.0, dur))})
+
+        if path == "/api/hide_card":
+            await COMP.hide_card()
+            return await _json_reply({"ok": True, "shown": False})
+
+        if path == "/api/state":
+            state = str(data.get("state") or "")
+            if state not in VALID_STATES:
+                return await _json_reply({"ok": False, "error": f"state must be one of {VALID_STATES}"}, 400)
+            await COMP.set_state(state)
+            return await _json_reply({"ok": True, "state": COMP.state})
+
+        if path == "/api/say":
+            text = str(data.get("text") or "").strip()
+            if not text:
+                return await _json_reply({"ok": False, "error": "text required"}, 400)
+            accepted = COMP.trigger_say(text)
+            return await _json_reply({"ok": accepted, "busy": not accepted}, 200 if accepted else 409)
+
+        if path == "/api/search":
+            q = str(data.get("query") or "").strip()
+            want_image = bool(data.get("want_image", False))
+            res = await asyncio.to_thread(search.web_search, q, 5, want_image)
+            return await _json_reply(res)
+
+        if path == "/api/ear":
+            if "enabled" in data:
+                COMP.ear_enabled = bool(data.get("enabled"))
+                log(f"ear: enabled={COMP.ear_enabled}")
+            return await _json_reply({"ok": True, "enabled": COMP.ear_enabled})
+
+        if path == "/api/wake":
+            # {"names": "echo,eko"} | {"names": ["echo"]} | {"names": ""} = wake off (any speech)
+            raw = data.get("names", data.get("name", None))
+            if isinstance(raw, str):
+                names = [n.strip().lower() for n in raw.split(",") if n.strip() and n.strip().lower() not in ("off", "none", "disable")]
+            elif isinstance(raw, list):
+                names = [str(n).strip().lower() for n in raw if str(n).strip()]
+            else:
+                names = []
+            COMP.wake_names = names
+            COMP.wake_until = 0.0
+            log(f"wake: names={COMP.wake_names or 'OFF (any speech)'}")
+            return await _json_reply({"ok": True, "enabled": bool(COMP.wake_names), "names": COMP.wake_names})
+
+        return 404, "application/json; charset=utf-8", b'{"error":"not found"}'
+
+    return 405, "application/json; charset=utf-8", b'{"error":"method not allowed"}'
+
+
+# ----------------------------------------------------------------------------
+# Connection handling (HTTP + WebSocket on the same port)
+# ----------------------------------------------------------------------------
+async def websocket_session(reader, writer, headers) -> None:
+    key = headers.get("sec-websocket-key", "")
+    accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+    resp = (
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    )
+    writer.write(resp.encode("ascii"))
+    await writer.drain()
+    conn = WSConn(reader, writer)
+    await COMP.add_ws(conn)
+    try:
+        while True:
+            frame = await read_ws_frame(reader)
+            if frame is None:
+                break
+            opcode, payload = frame
+            if opcode == 0x8:  # close
+                await conn.send_frame(0x8, b"")
+                break
+            if opcode == 0x9:  # ping
+                await conn.send_frame(0xA, payload)
+                continue
+            if opcode == 0x1:  # text
+                try:
+                    msg = json.loads(payload.decode("utf-8", "replace"))
+                except Exception:
+                    continue
+                if isinstance(msg, dict):
+                    try:
+                        await COMP.on_ws_message(conn, msg)
+                    except Exception as e:
+                        log(f"ws message error: {e}")
+    except (ConnectionError, asyncio.IncompleteReadError, asyncio.CancelledError):
+        pass
+    except Exception as e:
+        log(f"ws error: {type(e).__name__}: {e}")
+    finally:
+        conn.alive = False
+        COMP.remove_ws(conn)
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=15)
+    except Exception:
+        try:
+            writer.close()
+        except Exception:
+            pass
+        return
+    try:
+        head = raw.decode("iso-8859-1")
+        lines = head.split("\r\n")
+        parts = lines[0].split(" ")
+        if len(parts) < 2:
+            writer.close()
+            return
+        method, target = parts[0].upper(), parts[1]
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        path, _, query = target.partition("?")
+
+        if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
+            await websocket_session(reader, writer, headers)
+            return
+
+        try:
+            cl = int(headers.get("content-length") or 0)
+        except ValueError:
+            cl = 0
+        body = b""
+        if cl > 0:
+            if cl > 10 * 1024 * 1024:
+                writer.close()
+                return
+            body = await asyncio.wait_for(reader.readexactly(cl), timeout=15)
+
+        status, ctype, payload = await route_http(method, path, query, headers, body)
+        reason = {200: "OK", 204: "No Content", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict"}.get(status, "OK")
+        hdr = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: {ctype}\r\n"
+            f"Content-Length: {len(payload)}\r\n"
+            f"Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(hdr + payload)
+        await writer.drain()
+    except Exception as e:
+        log(f"http error: {type(e).__name__}: {e}")
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def main() -> None:
+    log(f"companion server starting on http://{HOST}:{PORT} (llama-server: {LLAMA_URL})")
+    server = await asyncio.start_server(handle_conn, HOST, PORT)
+    addrs = ", ".join(str(s.getsockname()) for s in server.sockets or [])
+    log(f"listening on {addrs}")
+    asyncio.create_task(COMP.ear_loop())
+    async with server:
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

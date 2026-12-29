@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Companion</title>
+<style>
+  :root { --accent: #8fd3ff; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #000000; color: #ffffff;
+    overflow: hidden; overscroll-behavior: none;
+    touch-action: manipulation;
+    user-select: none; -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    cursor: pointer;
+  }
+  #stage { position: fixed; inset: 0; background: #000000; }
+
+  #eyes { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+
+  /* --- tiny status chip (battery + network) --- */
+  #status {
+    position: fixed;
+    top: calc(env(safe-area-inset-top, 0px) + 12px);
+    right: 16px;
+    display: flex; align-items: center; gap: 7px;
+    font: 500 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: .08em;
+    color: #35435a;
+    pointer-events: none; z-index: 5;
+  }
+  #status .dot { width: 6px; height: 6px; border-radius: 50%; background: #2a3648; transition: background .4s, box-shadow .4s; }
+  #status .dot.on { background: #4fe0a2; box-shadow: 0 0 8px #4fe0a2cc; }
+  #status .sep { opacity: .45; }
+
+  /* --- transient caption (what was heard / what is being said) --- */
+  #caption {
+    position: fixed;
+    left: 50%;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 46px);
+    transform: translateX(-50%) translateY(6px);
+    width: min(86vw, 720px);
+    text-align: center;
+    font: 400 clamp(13px, 2.15vmin, 21px)/1.45 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
+    color: #93a5be;
+    opacity: 0;
+    transition: opacity .4s ease, transform .4s ease;
+    pointer-events: none; z-index: 6;
+    text-shadow: 0 1px 10px #000;
+    white-space: pre-wrap;
+    display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  #caption.visible { opacity: .92; transform: translateX(-50%) translateY(0); }
+
+  /* --- content card overlay --- */
+  #card {
+    position: fixed;
+    left: 50%; top: 50%;
+    width: min(86vw, 700px);
+    max-height: min(74vh, 920px);
+    transform: translate(-50%, -50%) scale(.93);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .26s ease, transform .34s cubic-bezier(.2,.8,.2,1);
+    background: linear-gradient(180deg, rgba(15,19,27,0.96), rgba(7,9,14,0.97));
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: 26px;
+    box-shadow: 0 26px 80px rgba(0,0,0,0.92), inset 0 1px 0 rgba(255,255,255,0.05);
+    overflow: hidden;
+    z-index: 10;
+    display: flex; flex-direction: column;
+  }
+  #card.visible { opacity: 1; transform: translate(-50%, -50%) scale(1); pointer-events: auto; }
+  #card .header {
+    display: flex; align-items: center; gap: 11px;
+    padding: 18px 22px 0 22px;
+    flex: none;
+  }
+  #cardAccent {
+    width: 8px; height: 8px; border-radius: 50%; flex: none;
+    background: var(--accent);
+    box-shadow: 0 0 12px var(--accent);
+    transition: background .3s, box-shadow .3s;
+  }
+  #cardTitle {
+    margin: 0;
+    font: 600 clamp(15px, 2.3vmin, 22px)/1.3 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
+    color: #eaf0fb; letter-spacing: .01em;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #card .body {
+    padding: 12px 22px 20px 22px;
+    overflow-y: auto; -webkit-overflow-scrolling: touch;
+    display: flex; flex-direction: column; gap: 14px;
+    touch-action: pan-y;
+  }
+  #cardText {
+    font: 400 clamp(14px, 2.15vmin, 21px)/1.52 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
+    color: #bcc9dd;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  #cardText:empty { display: none; }
+  #cardImg {
+    width: 100%; max-height: 40vh; object-fit: contain;
+    border-radius: 16px; background: #000;
+    display: none; flex: none;
+  }
+  #cardImg.visible { display: block; }
+  #card .bar { height: 3px; background: rgba(255,255,255,0.07); flex: none; }
+  #cardBar {
+    display: block; height: 100%; width: 100%;
+    background: var(--accent); opacity: .6;
+    transform-origin: left center; transform: scaleX(1);
+    transition: background .3s;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="eyes" aria-label="Companion eyes"></canvas>
+
+  <div id="status">
+    <span class="dot" id="netDot"></span><span id="netLabel">--</span>
+    <span class="sep">·</span>
+    <span id="battery">--%</span>
+  </div>
+
+  <div id="caption"></div>
+
+  <div id="card" role="dialog" aria-live="polite">
+    <div class="header">
+      <span id="cardAccent"></span>
+      <h1 id="cardTitle"></h1>
+    </div>
+    <div class="body">
+      <div id="cardText"></div>
+      <img id="cardImg" alt="">
+    </div>
+    <div class="bar"><i id="cardBar"></i></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  // ------------------------------------------------------------------ DOM
+  var canvas = document.getElementById('eyes');
+  var ctx = canvas.getContext('2d');
+  var cardEl = document.getElementById('card');
+  var cardTitle = document.getElementById('cardTitle');
+  var cardText = document.getElementById('cardText');
+  var cardImg = document.getElementById('cardImg');
+  var cardBar = document.getElementById('cardBar');
+  var captionEl = document.getElementById('caption');
+  var netDot = document.getElementById('netDot');
+  var netLabel = document.getElementById('netLabel');
+  var batteryEl = document.getElementById('battery');
+
+  // ------------------------------------------------------------------ state
+  var STATES = ['idle', 'listening', 'thinking', 'speaking'];
+  var PALETTE = {
+    idle:      [143, 211, 255],   // cool sky cyan
+    listening: [ 95, 242, 224],   // aqua mint
+    thinking:  [179, 155, 255],   // violet
+    speaking:  [255, 210, 122]    // warm amber
+  };
+  var state = 'idle';
+  var prevState = 'idle';
+  var stateT = 1;
+  var accent = PALETTE.idle.slice();
+  var t = 0;
+  var lastT = 0;
+
+  // card / corner-eyes tween
+  var cardVisible = false;
+  var cardTarget = 0;      // 0 fullscreen eyes, 1 corner eyes + card
+  var cardMix = 0;
+  var cardTimer = null;
+  var cardDuration = 14;
+
+  // blinking
+  var blink = 0;
+  var blinkPhase = null;
+  var nextBlinkAt = 1.6;
+  var openT = 0.94;
+
+  // listening rings
+  var rings = [];
+  var lastRingAt = -1;
+
+  // caption timer
+  var captionTimer = null;
+
+  // wake lock
+  var wakeLockSentinel = null;
+
+  // ------------------------------------------------------------------ helpers
+  function lerp(a, b, x) { return a + (b - a) * x; }
+  function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+  function ease(x) { x = clamp01(x); return x * x * (3 - 2 * x); }
+  function rgba(c, a) { return 'rgba(' + (c[0] | 0) + ',' + (c[1] | 0) + ',' + (c[2] | 0) + ',' + a + ')'; }
+
+  function roundRectPath(c, x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    if (r < 0) r = 0;
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  // ------------------------------------------------------------------ canvas sizing
+  var W = 0, H = 0, DPR = 1;
+  function resize() {
+    W = window.innerWidth || document.documentElement.clientWidth || 360;
+    H = window.innerHeight || document.documentElement.clientHeight || 640;
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', function () { setTimeout(resize, 150); });
+  resize();
+
+  // ------------------------------------------------------------------ state changes
+  function setState(s) {
+    if (STATES.indexOf(s) === -1) s = 'idle';
+    if (s === state) return;
+    prevState = state;
+    state = s;
+    stateT = 0;
+    if (state === 'listening') { rings = []; lastRingAt = -1; }
+    if (state === 'listening') { nextBlinkAt = Math.max(nextBlinkAt, 2.5); }
+  }
+
+  // ------------------------------------------------------------------ gaze & drawing
+  function gaze() {
+    if (state === 'idle') {
+      return {
+        x: Math.sin(t * 0.33) * 0.42 + Math.sin(t * 0.13 + 1.2) * 0.18,
+        y: Math.sin(t * 0.27 + 0.6) * 0.20 - 0.05
+      };
+    }
+    if (state === 'listening') {
+      return { x: Math.sin(t * 1.7) * 0.06, y: Math.cos(t * 1.3) * 0.05 - 0.03 };
+    }
+    if (state === 'thinking') {
+      return { x: Math.sin(t * 0.9) * 0.6, y: -0.42 + Math.sin(t * 1.8) * 0.08 };
+    }
+    // speaking
+    return { x: Math.sin(t * 2.1) * 0.15, y: Math.sin(t * 1.4 + 0.5) * 0.07 };
+  }
+
+  function drawEye(cx0, cy0, w, h, look, openness) {
+    var a = accent;
+    var bob = (state === 'speaking') ? Math.sin(t * 6.3) * h * 0.020 : 0;
+    var y = cy0 + bob;
+    var oh = Math.max(1.5, h * openness);
+    var oy = y - oh / 2;
+    var x = cx0 - w / 2;
+    var r = w * 0.5;
+
+    ctx.save();
+
+    // glassy pill fill
+    roundRectPath(ctx, x, oy, w, oh, r);
+    var fillGrad = ctx.createLinearGradient(0, oy, 0, oy + oh);
+    fillGrad.addColorStop(0, rgba(a, 0.17));
+    fillGrad.addColorStop(0.55, rgba(a, 0.055));
+    fillGrad.addColorStop(1, rgba(a, 0.11));
+    ctx.fillStyle = fillGrad;
+    ctx.fill();
+
+    // iris (clipped inside the eye)
+    ctx.save();
+    roundRectPath(ctx, x, oy, w, oh, r);
+    ctx.clip();
+
+    var irisScale = state === 'listening' ? 1.14 : state === 'thinking' ? 0.88 : 1.0;
+    var pulse = 1 + (state === 'speaking' ? 0.055 * Math.sin(t * 8.4) : 0.025 * Math.sin(t * 2.1));
+    var irisR = w * 0.30 * irisScale * pulse;
+    var ix = cx0 + look.x * w * 0.20;
+    var iy = y + look.y * h * 0.19;
+
+    ctx.shadowColor = rgba(a, 0.95);
+    ctx.shadowBlur = w * 0.30;
+    var irisGrad = ctx.createRadialGradient(ix, iy, irisR * 0.04, ix, iy, irisR);
+    irisGrad.addColorStop(0, 'rgba(255,255,255,0.98)');
+    irisGrad.addColorStop(0.34, rgba(a, 0.96));
+    irisGrad.addColorStop(1, rgba(a, 0.5));
+    ctx.fillStyle = irisGrad;
+    ctx.beginPath();
+    ctx.arc(ix, iy, irisR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // highlight glint
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(255,255,255,0.88)';
+    ctx.beginPath();
+    ctx.arc(ix - irisR * 0.33, iy - irisR * 0.36, irisR * 0.16, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // glowing outline
+    ctx.shadowColor = rgba(a, 0.78);
+    ctx.shadowBlur = w * 0.15;
+    ctx.lineWidth = Math.max(1.5, w * 0.028);
+    ctx.strokeStyle = rgba(a, 0.92);
+    roundRectPath(ctx, x, oy, w, oh, r);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawRings(dt, w, h, gap) {
+    if (lastRingAt < 0) lastRingAt = t;
+    if (t - lastRingAt > 0.5) {
+      rings.push(t);
+      lastRingAt = t;
+    }
+    var keep = [];
+    for (var i = 0; i < rings.length; i++) if (t - rings[i] < 1.7) keep.push(rings[i]);
+    rings = keep;
+
+    var centers = [-(gap / 2 + w / 2), (gap / 2 + w / 2)];
+    for (var ri = 0; ri < rings.length; ri++) {
+      var p = (t - rings[ri]) / 1.7;
+      var rad = w * 0.56 + p * w * 0.62;
+      ctx.save();
+      ctx.strokeStyle = rgba(accent, (1 - p) * 0.34);
+      ctx.lineWidth = Math.max(1, w * 0.018);
+      for (var k = 0; k < 2; k++) {
+        ctx.beginPath();
+        ctx.ellipse(centers[k], 0, rad * 0.92, rad * 1.04, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawDots(w, h) {
+    var y0 = -h * 0.86;
+    var r = Math.max(2.4, w * 0.042);
+    for (var i = 0; i < 3; i++) {
+      var phase = (t * 2.1 - i * 0.26) % 1;
+      if (phase < 0) phase += 1;
+      var bounce = Math.max(0, Math.sin(phase * Math.PI * 2)) * r * 1.7;
+      var alpha = 0.45 + 0.4 * Math.abs(Math.sin(phase * Math.PI));
+      ctx.save();
+      ctx.fillStyle = rgba(accent, alpha);
+      ctx.shadowColor = rgba(accent, 0.85);
+      ctx.shadowBlur = r * 2.6;
+      ctx.beginPath();
+      ctx.arc((i - 1) * r * 3.4, y0 - bounce, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawEq(w, h) {
+    var n = 5;
+    var bw = Math.max(3, w * 0.055);
+    var bh = w * 0.17;
+    var sp = bw * 1.95;
+    var yBottom = h * 0.78;
+    for (var i = 0; i < n; i++) {
+      var amp = 0.28 + 0.72 * Math.abs(Math.sin(t * (5.4 + i * 0.73) + i * 1.37));
+      var hh = Math.max(bw, bh * amp);
+      ctx.fillStyle = rgba(accent, 0.5);
+      roundRectPath(ctx, (i - (n - 1) / 2) * sp - bw / 2, yBottom - hh, bw, hh, bw / 2);
+      ctx.fill();
+    }
+  }
+
+  function draw(dt) {
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    var portrait = H >= W;
+    var eyeW = Math.max(46, Math.min(W * 0.30, H * 0.30, 180));
+    var eyeH = eyeW * 1.16;
+    var gap = eyeW * 0.34;
+    var totalW = eyeW * 2 + gap;
+    var fullCx = W / 2;
+    var fullCy = H * (portrait ? 0.45 : 0.48);
+
+    // corner layout (eyes shrink into the top-left corner while a card is visible)
+    var CORNER_SCALE = 0.22;
+    var cornerCx = 20 + totalW * CORNER_SCALE / 2;
+    var cornerCy = 20 + eyeH * CORNER_SCALE / 2;
+
+    var m = ease(cardMix);
+    var s = Math.pow(CORNER_SCALE, m);
+    var ex = lerp(fullCx, cornerCx, m);
+    var ey = lerp(fullCy, cornerCy, m);
+
+    ctx.save();
+    ctx.translate(ex, ey);
+    ctx.scale(s, s);
+
+    var look = gaze();
+    var openness = Math.max(0.035, (1 - blink)) * openT / 0.94;
+    // normalize so openT=0.94 -> 1.0 multiplier
+    openness = Math.max(0.035, (1 - blink) * (openT / 0.94));
+
+    if (state === 'listening' && m < 0.65) drawRings(dt, eyeW, eyeH, gap);
+
+    drawEye(-(gap / 2 + eyeW / 2), 0, eyeW, eyeH, look, openness);
+    drawEye(+(gap / 2 + eyeW / 2), 0, eyeW, eyeH, look, openness);
+
+    if (state === 'thinking' && m < 0.65) drawDots(eyeW, eyeH);
+    if (state === 'speaking' && m < 0.65) drawEq(eyeW, eyeH);
+
+    ctx.restore();
+  }
+
+  // ------------------------------------------------------------------ animation loop
+  function frame(now) {
+    if (!lastT) lastT = now;
+    var dt = (now - lastT) / 1000;
+    lastT = now;
+    if (dt > 0.05) dt = 0.05;
+    if (dt < 0) dt = 0;
+    t += dt;
+
+    // smooth accent colour transition
+    stateT = Math.min(1, stateT + dt * 3.2);
+    var pe = ease(stateT);
+    var from = PALETTE[prevState], to = PALETTE[state];
+    accent = [lerp(from[0], to[0], pe), lerp(from[1], to[1], pe), lerp(from[2], to[2], pe)];
+    document.documentElement.style.setProperty('--accent', rgba(accent, 1));
+
+    // card / corner eyes tween
+    cardMix += (cardTarget - cardMix) * Math.min(1, dt * 6.5);
+    if (Math.abs(cardTarget - cardMix) < 0.002) cardMix = cardTarget;
+
+    // blinking
+    nextBlinkAt -= dt;
+    if (!blinkPhase && nextBlinkAt <= 0) {
+      blinkPhase = { start: t, dur: 0.17, double: Math.random() < 0.18, second: false };
+    }
+    if (blinkPhase) {
+      var p = (t - blinkPhase.start) / blinkPhase.dur;
+      if (p >= 1) {
+        if (blinkPhase.double && !blinkPhase.second) {
+          blinkPhase.second = true;
+          blinkPhase.start = t;
+          blink = 0;
+        } else {
+          blinkPhase = null;
+          blink = 0;
+          nextBlinkAt = state === 'listening' ? 4 + Math.random() * 3 : 2.2 + Math.random() * 4.2;
+        }
+      } else {
+        blink = p < 0.5 ? ease(p * 2) : 1 - ease((p - 0.5) * 2);
+      }
+    } else {
+      blink = 0;
+    }
+
+    // target openness per state
+    var targetOpen = 0.94;
+    if (state === 'listening') targetOpen = 1.12;
+    else if (state === 'thinking') targetOpen = 0.74;
+    else if (state === 'speaking') targetOpen = 0.90 + 0.11 * Math.abs(Math.sin(t * 6.1));
+    openT += (targetOpen - openT) * Math.min(1, dt * 6.5);
+
+    draw(dt);
+    requestAnimationFrame(frame);
+  }
+
+  // ------------------------------------------------------------------ card
+  function showCard(msg) {
+    var dur = Math.max(1.5, Number(msg.duration_s) || 14);
+    cardTitle.textContent = msg.title || '';
+    cardText.textContent = msg.text || '';
+    var img = msg.image_url || '';
+    if (img) {
+      cardImg.classList.remove('visible');
+      cardImg.onload = function () { cardImg.classList.add('visible'); };
+      cardImg.onerror = function () { cardImg.classList.remove('visible'); };
+      cardImg.src = img;
+    } else {
+      cardImg.classList.remove('visible');
+      cardImg.removeAttribute('src');
+    }
+    cardEl.classList.add('visible');
+    cardVisible = true;
+    cardTarget = 1;
+    cardDuration = dur;
+
+    if (cardTimer) clearTimeout(cardTimer);
+    cardTimer = setTimeout(function () { hideCard(false); }, dur * 1000);
+
+    // progress bar
+    cardBar.style.transition = 'none';
+    cardBar.style.transform = 'scaleX(1)';
+    void cardBar.offsetWidth;
+    cardBar.style.transition = 'transform ' + dur + 's linear';
+    cardBar.style.transform = 'scaleX(0)';
+  }
+
+  function hideCard(notifyServer) {
+    if (!cardVisible && cardTarget === 0) return;
+    if (cardTimer) { clearTimeout(cardTimer); cardTimer = null; }
+    cardEl.classList.remove('visible');
+    cardImg.classList.remove('visible');
+    cardVisible = false;
+    cardTarget = 0;
+    if (notifyServer) send({ type: 'card_dismissed' });
+  }
+
+  // ------------------------------------------------------------------ caption
+  function showCaption(text, ms) {
+    captionEl.textContent = text || '';
+    if (!text) { captionEl.classList.remove('visible'); return; }
+    captionEl.classList.add('visible');
+    if (captionTimer) clearTimeout(captionTimer);
+    captionTimer = setTimeout(function () { captionEl.classList.remove('visible'); }, ms || 7000);
+  }
+
+  // ------------------------------------------------------------------ websocket
+  var ws = null;
+  var retry = 600;
+  var pingTimer = null;
+
+  function send(obj) {
+    if (ws && ws.readyState === 1) {
+      try { ws.send(JSON.stringify(obj)); } catch (e) {}
+    }
+  }
+
+  function scheduleReconnect() {
+    var d = retry;
+    retry = Math.min(3000, retry * 1.5);
+    setTimeout(connect, d);
+  }
+
+  function connect() {
+    var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    try {
+      ws = new WebSocket(proto + location.host + '/ws');
+    } catch (e) {
+      scheduleReconnect();
+      return;
+    }
+    ws.onopen = function () {
+      retry = 600;
+      send({ type: 'hello' });
+      if (pingTimer) clearInterval(pingTimer);
+      pingTimer = setInterval(function () { send({ type: 'ping' }); }, 20000);
+    };
+    ws.onmessage = function (ev) {
+      var msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      handleMessage(msg);
+    };
+    ws.onclose = function () {
+      if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+      scheduleReconnect();
+    };
+    ws.onerror = function () {
+      try { ws.close(); } catch (e) {}
+    };
+  }
+
+  function handleMessage(msg) {
+    if (!msg || !msg.type) return;
+    switch (msg.type) {
+      case 'state':
+        setState(msg.state);
+        break;
+      case 'show_card':
+        showCard(msg);
+        break;
+      case 'hide_card':
+        hideCard(false);
+        break;
+      case 'transcript':
+        if (msg.role === 'user') {
+          if (msg.text) showCaption('\u201C' + msg.text + '\u201D', 6000);
+          else if (msg.note === 'no speech detected') showCaption('I didn\u2019t hear anything. Tap to try again.', 3500);
+          else if (msg.note === 'microphone error') showCaption('Microphone error. Tap to try again.', 3500);
+        } else if (msg.role === 'assistant' && msg.text) {
+          showCaption(msg.text, 9000);
+        }
+        break;
+      case 'pong':
+      default:
+        break;
+    }
+  }
+
+  // ------------------------------------------------------------------ wake lock / fullscreen / tap
+  async function requestWakeLock() {
+    try {
+      if ('wakeLock' in navigator && !wakeLockSentinel) {
+        wakeLockSentinel = await navigator.wakeLock.request('screen');
+        wakeLockSentinel.addEventListener('release', function () { wakeLockSentinel = null; });
+      }
+    } catch (e) {}
+  }
+
+  function requestFullscreenOnce() {
+    try {
+      var el = document.documentElement;
+      if (!document.fullscreenElement && el.requestFullscreen) {
+        var p = el.requestFullscreen();
+        if (p && p.catch) p.catch(function () {});
+      }
+    } catch (e) {}
+  }
+
+  function onTap() {
+    requestWakeLock();
+    requestFullscreenOnce();
+    if (cardVisible) {
+      hideCard(true);
+      return;
+    }
+    send({ type: 'tap' });
+    if (state === 'idle') setState('listening');
+  }
+
+  document.addEventListener('click', function (e) {
+    e.preventDefault();
+    onTap();
+  }, false);
+
+  window.addEventListener('keydown', function (e) {
+    if (e.code === 'Space' || e.code === 'Enter') {
+      e.preventDefault();
+      onTap();
+    }
+  }, false);
+
+  document.addEventListener('contextmenu', function (e) { e.preventDefault(); }, false);
+
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) {
+      requestWakeLock();
+      if (!ws || ws.readyState > 1) connect();
+    }
+  }, false);
+
+  // ------------------------------------------------------------------ status poll
+  function pollStatus() {
+    fetch('/api/status', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
+      if (d && d.battery && typeof d.battery.percentage === 'number') batteryEl.textContent = d.battery.percentage + '%';
+      var online = !!(d && (d.online || (d.net && d.net.online)));
+      if (netDot) netDot.classList.toggle('on', online);
+      if (netLabel) netLabel.textContent = online ? 'online' : 'offline';
+    }).catch(function () {});
+  }
+  setInterval(pollStatus, 15000);
+  pollStatus();
+
+  // ------------------------------------------------------------------ boot
+  connect();
+  requestWakeLock();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

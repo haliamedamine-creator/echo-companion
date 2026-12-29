@@ -4,10 +4,11 @@ __pycache__/
 .venv/
 venv/
 
-# Runtime artifacts (logs, scratch audio, camera captures, pid files)
+# Runtime artifacts (logs, scratch audio, camera captures, pid files, long-term memory)
 logs/
 tmp/
 captures/
+memory/
 *.log
 *.pid
 

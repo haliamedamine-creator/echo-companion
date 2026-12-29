@@ -16,6 +16,7 @@ Full-screen OLED eyes, a wake word ("Echo"), a zero-lag keyword router, local sp
 ## Features
 
 - **Zero-lag intent router** — `server.py` classifies every request with deterministic keyword matching (`route_intent`: `weather | places | vision | search | chat`) and calls the right tool directly. No LLM tool-calling loop, no waiting for the model to decide. The LLM is only used for the final short chat reply, the 2-sentence search summary and the on-demand vision answer.
+- **Long-term memory (persistent storage)** — `tools/memory.py` stores facts in `memory/facts.json` (+ a human-readable `facts.md`) and an append-only log of every turn in `memory/turns.jsonl` on the phone's internal storage. *"Echo, remember that I like coffee"* / *"my name is Amine"* saves a fact; *"Echo, what do you remember?"*, *"what's my name?"*, *"do you remember my favourite food?"* recall it straight from storage in ~0.02 s (no LLM); *"forget about …"* / *"clear your memory"* removes facts. Remembered facts are injected into chat prompts when relevant, *"what's my …?"* questions are answered directly from memory, and the previous exchange is restored from `turns.jsonl` after a restart.
 - **Weather (≤ ~0.5 s)** — `tools/weather.py`: `termux-location` / IP location → **Open-Meteo** (free, no API key) → card with now / today / tomorrow + one spoken sentence.
 - **Nearby shops & places (~0.2–0.6 s)** — `tools/places.py`: location → **OpenStreetMap Overpass API** (free, no key) → distance-sorted list card + the closest 3 spoken. Query words pick the category (restaurants, cafés, pharmacies, ATMs/banks, supermarkets, fuel, hospitals, hotels, parking, gyms, post offices, or a generic shop mix).
 - **Web search + summary** — `tools/search.py`: DuckDuckGo top 3 snippets (+ Google News RSS for news-intent queries, Wikipedia fallback, optional Bing image) → summarized in 2 short sentences by Qwen3.5-0.8B → card + TTS.
@@ -61,6 +62,9 @@ Voice: ear captures → wake gate → whisper → router → tool / short LLM ca
 
 | You say | Intent | Handler | What you get |
 |---|---|---|---|
+| *"Remember that my favourite food is pizza"* / *"my name is Amine"* | `remember` | facts.json | *"Got it. Your favourite food is pizza."* (~0.02 s, no LLM) |
+| *"What do you remember?"* / *"what's my name?"* / *"do you remember my favourite food"* | `recall` | facts.json + turns.jsonl | memory card + spoken list / *"Your name is Amine."* (~0.02 s) |
+| *"Forget about my favourite food"* / *"clear your memory"* | `forget` | facts.json | *"Okay, I forgot: my favourite food is pizza."* |
 | *"Echo, what's the weather?"* / *"will it rain tomorrow"* | `weather` | Open-Meteo | *"It's 4 degrees and moderate drizzle in Vilnius, with a high of 5 and a low of 2, and a 100 percent chance of rain."* + 4-line card |
 | *"Find nearby restaurants"* / *"any pharmacy near me"* | `places` | Overpass | *"Closest restaurants: McDonald's (200 m), Neringa Restoranas (290 m), and 400 laipsnių (290 m)."* + 8-item card |
 | *"What do you see?"* / *"how many fingers am I holding"* | `vision` | camera 512 px + 0.8B vision | 1–2 sentence description + photo card |
@@ -99,9 +103,12 @@ echo-companion/
 │   ├── weather.py       # termux-location / IP → Open-Meteo (card + one spoken sentence)
 │   ├── places.py        # location → OpenStreetMap Overpass API (list card + top 3 spoken)
 │   ├── location.py      # location chain: IP geolocation → termux-location passive/GPS (cached 10 min)
+│   ├── memory.py        # long-term memory: facts.json + facts.md + turns.jsonl (add/search/remove/recall)
 │   └── search.py        # connectivity check + DuckDuckGo / Google News RSS / Wikipedia / Bing Images
 ├── tests/
 │   ├── gate_d.py        # WebSocket test: 4 eye states, show_card auto/manual hide, ping
+│   ├── router_test.py   # unit tests: route_intent, find_wake, _pick_camera (62 checks)
+│   ├── memory_test.py   # unit tests: fact storage, search, answers, turn log (20 checks)
 │   ├── turn.py          # drive a text/voice turn and print the pipeline summary
 │   └── voice_e2e.py     # speaker→mic voice query end-to-end
 ├── scripts/             # helpers for ~/ai/scripts: start-server.sh (llama-server), chat-test.sh, vision-test.sh, …
@@ -159,6 +166,8 @@ Base URL `http://127.0.0.1:8080`.
 | GET | `/api/last_turn` | last turn summary (`input`, `intent`, `reply`, `tools`, `weather`/`places`/`search`/`vision`, `tts`, `stt_seconds`, `started`, `done`, `status`) |
 | GET | `/api/weather` | raw weather result (`spoken`, `card_title`, `card_text`, current + today/tomorrow) |
 | GET | `/api/places?q=nearby+pharmacy` | raw nearby-places result (`label`, `items`, `spoken`, `card_text`) |
+| GET | `/api/memory` | long-term memory: `facts` list + `stats` (`facts`, `turns`, storage paths) |
+| POST | `/api/memory` | `{"action":"add","text":"..."}` · `{"action":"forget","query":"..."}` · `{"action":"clear"}` · `{"action":"search","query":"..."}` |
 | GET | `/api/ear` | ear + wake state: `mode`, `checks`, `triggers`, `last_score`, thresholds, `wake_enabled`, `wake_names`, `wake_hits`, `last_ignored` |
 | POST | `/api/ear` | `{"enabled": false}` — pause/resume hands-free listening |
 | GET | `/api/wake` | wake word state: `enabled`, `names`, `window_s`, `hits`, `window_remaining_s`, `last_ignored` |
@@ -189,6 +198,7 @@ Environment variables read by `server.py` (all optional):
 | `COMPANION_VAD_ROTATE` / `COMPANION_VAD_COOLDOWN` | `300` / `1.6` | idle stream rotation, pause after speaking |
 | `COMPANION_WAKE_WORD` | `echo` | comma-separated wake names/aliases; empty = wake word off |
 | `COMPANION_WAKE_WINDOW_S` / `COMPANION_WAKE_CHIME` | `10` / `1` | listening window after the name; chime on/off |
+| `COMPANION_MEMORY_DIR` | `~/ai/companion/memory` | folder for `facts.json`, `facts.md`, `turns.jsonl` (persistent storage) |
 
 `llama-server` flags (see `scripts/start-server.sh`): `-c 2048 -np 1 -t 4 -tb 6 -fa on --reasoning off --cache-reuse 256 --image-max-tokens 1024 --host 127.0.0.1 --port 8081 --no-webui`.
 
@@ -198,6 +208,9 @@ Environment variables read by `server.py` (all optional):
 |---|---|---|
 | Weather | **0.40 s** cold location · **0.01 s** cached | Open-Meteo + IP location, no LLM |
 | Nearby places | **0.22–0.6 s** | Overpass API, no LLM |
+| Long-term memory: remember / recall / forget | **0.01–0.03 s** (~0.2 s list with card) | facts.json on internal storage, no LLM |
+| Chat with a remembered fact (*"Suggest a dessert after my favourite food"*) | ~5 s | relevant facts injected into the prompt → *"After your pizza, try a chocolate fondant…"* |
+| Offline weather / places | **0.01 s** | connectivity cached → instant spoken message |
 | Chat reply (*"What is 12 times 12?"*) | **2–4 s** (identical repeat: 1.1 s) | 114-token prompt at ~35 tok/s prefill + ~14 tok/s generation |
 | Search + 2-sentence summary | **7–9 s** | DDG fetch ~1.5 s + 0.8B summary (≈218-token prompt, ~0.5 s gen) |
 | Vision (512 px, ~330 image tokens) | **17–20 s** | 15 s prompt + 1.6 s gen on the 0.8B model |
@@ -221,6 +234,11 @@ python -u ~/ai/companion/tests/turn.py text "What is the capital of Australia?" 
 python -u ~/ai/companion/tests/voice_e2e.py "What is the latest news about OpenAI?"   # speaker → mic E2E
 python ~/ai/companion/tools/weather.py                           # raw weather JSON
 python ~/ai/companion/tools/places.py "nearby pharmacy"          # raw places JSON
+python ~/ai/companion/tools/memory.py list                       # stored facts + stats
+python -u ~/ai/companion/tests/turn.py text "Remember that I like coffee"
+python -u ~/ai/companion/tests/turn.py text "What do you remember?"
+python ~/ai/companion/tests/router_test.py                       # router/wake/camera unit tests
+python ~/ai/companion/tests/memory_test.py                       # memory storage unit tests
 python ~/ai/companion/tools/audio.py selftest 3                  # record → STT → piper → play
 python ~/ai/companion/tools/camera.py 512 1                      # capture, resize, <300 KB check
 python ~/ai/companion/tools/search.py --check                    # connectivity
@@ -230,7 +248,8 @@ Verified: router intent tests (30/30), weather card + speech, nearby restaurants
 
 ## Design notes
 
-- **Zero-lag routing:** the old design let the 2B model choose tools over 2–3 LLM rounds (25–80 s per turn). Now a deterministic regex router picks `weather / places / vision / search / chat` in microseconds and only uses the LLM where language is actually needed — weather and places never touch the LLM at all.
+- **Zero-lag routing:** the old design let the 2B model choose tools over 2–3 LLM rounds (25–80 s per turn). Now a deterministic regex router picks `remember / recall / forget / weather / places / vision / search / chat` in microseconds and only uses the LLM where language is actually needed — memory, weather and places never touch the LLM at all.
+- **Long-term memory on storage:** `memory/facts.json` is written atomically (tmp + rename) with a human-readable `facts.md` mirror; `memory/turns.jsonl` is an append-only log of every completed turn (trimmed to the newest half beyond 5000 lines). Fact retrieval is a stopword-filtered keyword-overlap score (no embeddings, no extra deps). *"What's my …?"* questions whose content words all appear in one fact are answered directly; other chat prompts get up to 4 relevant facts as `Remembered facts: …`; the previous exchange is reloaded from `turns.jsonl` on startup.
 - **Qwen3.5-0.8B instead of 2B:** prefill jumps from ~14 to ~26–36 tok/s and generation from ~6.8 to ~14.4 tok/s, with the mmproj vision projector working unchanged. `-fa on` and `--reasoning off` keep it light; `--cache-reuse 256` reuses identical prompt prefixes (a repeated chat prompt processes 4 tokens instead of 114).
 - **Location on a de-Googled phone:** LineageOS has no `network` location provider, `termux-location -p passive/gps` times out indoors, so `location.py` gets coordinates from IP geolocation (ipwho.is → ip-api.com) first and only then tries `termux-location` (passive, then GPS). Cached 10 minutes. `ACCESS_BACKGROUND_LOCATION` is granted to Termux:API so the termux-location fallback is allowed to run.
 - **Why Ogg/Opus for the live ear?** `termux-microphone-record` m4a files are unreadable until the `moov` atom is written on stop, and stopping/restarting the recorder creates a 0.6–0.9 s dead-air splice that ate words ("fingers", "is it"). `-e opus` writes Ogg pages progressively, so `OggStreamReader` parses complete pages from the growing file, prepends the OpusHead/OpusTags header and pipes chunks through `ffmpeg -f ogg -i pipe:0`. One recording, zero gaps.

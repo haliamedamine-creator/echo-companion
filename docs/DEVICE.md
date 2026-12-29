@@ -81,6 +81,7 @@ Client-side ffmpeg downscaling is mandatory (the server's image token grid scale
 | Chat | *"What is 12 times 12?"* → *"12 times 12 equals 144."* (4 s, repeat 1.1 s); *"Tell me a joke"* → 2 s |
 | Offline (Wi-Fi + data off) | weather → *"I'm offline right now, so I can't check the weather…"* (0.01 s); places → offline message; *"What is the capital of Australia?"* → *"Australia's capital is Canberra."* (local, 2.2 s); math → correct |
 | Voice E2E (speaker → mic) | *"Echo, what's the weather?"* → wake stripped → intent `weather` → card + piper TTS (6.98 s speech), ~19 s total |
+| Long-term memory | `Remember that my favourite food is pizza` → *"Got it. Your favourite food is pizza."* (0.29 s); `My name is Amine` → *"Got it. Your name is Amine."* (0.02 s); `Remember that I like coffee`; `What do you remember?` → card + *"I remember 3 things. Your favourite food is pizza. Your name is Amine. You like coffee."* (0.03 s); `What's my name?` → *"Your name is Amine."* (0.02 s); `What's my favourite food?` → *"Your favourite food is pizza."* (direct, chat intent, 0.01 s); `Do I like coffee?` → *"You like coffee."*; `Do you remember my favourite food?` / `What did I tell you about coffee?` → answered from memory; **facts survived a companion restart**; `Suggest a dessert after my favourite food` → *"After your pizza, try a chocolate fondant with vanilla ice cream."* (fact injected into the 0.8B prompt, 5 s); `Forget about my favourite food.` → *"Okay, I forgot: my favourite food is pizza."*; `Forget everything.` → *"Okay, I cleared all 2 of my memories."*; voice `Echo, remember that I like tea.` → *"Got it. You like tea."* + TTS (first audio 2.4 s); `turns.jsonl` logged all 16+ turns; `facts.md` mirror on disk. Unit tests: `memory_test.py` 20/20, `router_test.py` 62/62. |
 | Hands-free ear (earlier) | *"Echo."* → chime + 10 s window → *"What is the capital of France?"* → *"Paris."*; *"Echo, what is two plus two?"* → *"2 plus 2 equals 4."*; non-wake speech ignored |
 | WebSocket / UI | 4 eye states, `show_card` auto-hide 2.5 s, manual hide, ping/pong; screenshots in `docs/screenshots/` |
 | TTS pipelining | 2-sentence reply: first audio 2.66–3.8 s; long single sentence split at commas: first audio 3.11 s for a 7.2 s reply |
@@ -144,7 +145,15 @@ A window counts as speech only if `rms >= 350 and hf_ratio >= 0.22`. Onset needs
 | Bing Images HTML | ✅ | `murl` extraction for an optional card image. |
 | SearXNG instances, Mojeek, Ecosia, Qwant, Brave, Startpage, Yahoo, Bing web | ❌ | challenges / 403 / 429 / JS-only / junk results |
 
-### 10. Misc
+### 10. Long-term memory (storage)
+
+- Files under `~/ai/companion/memory/`: `facts.json` (`[{"id","text","created","source"}]`, written atomically via tmp + rename), `facts.md` (human-readable mirror), `turns.jsonl` (append-only log of every completed turn: `ts, source, intent, input, reply, tools, online`; trimmed to the newest 2500 lines beyond 5000). Folder override: `COMPANION_MEMORY_DIR`; excluded from git via `.gitignore`.
+- Memory intents are routed before everything else: `remember` (*"remember that …"*, *"note that …"*, *"don't forget …"*, *"my name is …"*, *"call me …"*), `forget` (*"forget about …"*, *"forget everything"*, *"clear your memory"*), `recall` (*"what do you remember"*, *"what's my name"*, *"who am I"*, *"do you remember X"*, *"what do you know about X"*, *"what did I tell you about X"*, *"list memory"*). All three are answered in 0.01–0.03 s with no LLM call.
+- Retrieval is a stopword-filtered keyword-overlap score (no embeddings, no extra dependencies). `answer_from_facts()` answers possessive questions (*"what's my favourite food?"*) directly when every content word matches one fact, rewriting first person → second person ("my name is Amine" → "Your name is Amine."); other chat prompts receive up to 4 relevant facts as `Remembered facts: …`; topic recall falls back to `search_turns()` (*"Earlier you said: …"*).
+- Facts persist across restarts (verified), the last exchange is reloaded into `history` from `turns.jsonl` on startup, and *"what do you remember?"* shows a memory card with the latest facts and their save dates.
+- Controlled via `GET/POST /api/memory` (`add`, `forget`, `clear`, `search`) or the CLI: `python tools/memory.py list|add|search|turns|clear`.
+
+### 11. Misc
 
 - llama.cpp on Termux has no GPU backend (`-ngl` ignored); `--reasoning off` suppresses Qwen thinking blocks; `llama-cli` in non-TTY prints nothing — always use `llama-server`'s HTTP API.
 - Jelly (LineageOS browser) does not request `RECORD_AUDIO`, so browser-side mic capture isn't possible; the Termux ear does the listening and the browser is purely the eyes.

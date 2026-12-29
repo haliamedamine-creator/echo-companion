@@ -24,6 +24,8 @@ REST:
   POST /api/search            {"query": "...", "want_image": false} -> raw search result
   GET  /api/weather           termux-location/IP -> Open-Meteo (raw result)
   GET  /api/places?q=...      location -> OpenStreetMap Overpass API (raw result)
+  GET  /api/memory            long-term memory facts + stats (memory/facts.json, turns.jsonl)
+  POST /api/memory            {"action":"add|forget|clear|search", ...}
   GET/POST /api/ear, /api/wake   hands-free ear and wake-word state
 
 State machine: idle -> listening -> thinking -> speaking -> idle
@@ -52,7 +54,7 @@ COMP_DIR = Path(__file__).resolve().parent
 if str(COMP_DIR) not in sys.path:
     sys.path.insert(0, str(COMP_DIR))
 
-from tools import audio, camera, places, search, weather  # noqa: E402
+from tools import audio, camera, memory, places, search, weather  # noqa: E402
 
 # ----------------------------------------------------------------------------
 # Config
@@ -134,13 +136,32 @@ _RX_SEARCH = re.compile(
     r"what (is|are|was|were|happened|does|do)|when (is|was|did|will|does)|where (is|was|does|did)|"
     r"why (is|do|does|did)|how (much|many|old|far|long|tall|big|fast|does)|tell me about|price of|cost of|"
     r"score|results?)\b", re.I)
+# Long-term memory intents (storage-backed, see tools/memory.py)
+_RX_REMEMBER = re.compile(
+    r"^\s*(?:please\s+)?(?:remember|note down|note that|note|keep in mind|don'?t forget|do not forget|make a note(?: that)?)\b"
+    r"[\s:,-]*(?:that\b)?[\s:,-]*(.+)$", re.I)
+_RX_NAME = re.compile(r"^\s*(?:my name is|call me)\s+(.+?)[\s.!]*$", re.I)
+_RX_FORGET = re.compile(
+    r"^\s*(?:please\s+)?(?:forget|delete|erase|remove)\b"
+    r"|\b(?:clear|wipe|reset)\b.{0,24}\b(memory|memories|everything|facts)\b", re.I)
+_RX_RECALL = re.compile(
+    r"\b(what do you (remember|know)|what have you (remembered|learned)|do you remember|recall\b|"
+    r"what('s| is) my name|who am i\b|what did i (tell|say)|list (your )?(memor(y|ies)|facts)|"
+    r"show (me )?(your )?memor(y|ies)|(your )?memor(y|ies)\b)", re.I)
 
 
 def route_intent(text: str) -> str:
-    """Fast deterministic intent router: weather | places | vision | search | chat."""
+    """Fast deterministic intent router:
+    remember | recall | forget | weather | places | vision | search | chat."""
     t = (text or "").strip()
     if not t:
         return "chat"
+    if _RX_FORGET.search(t):
+        return "forget"
+    if _RX_REMEMBER.match(t) or _RX_NAME.match(t):
+        return "remember"
+    if _RX_RECALL.search(t):
+        return "recall"
     if _RX_WEATHER.search(t):
         return "weather"
     if _RX_PLACES.search(t):
@@ -449,6 +470,14 @@ class Companion:
         self.wake_until: float = 0.0
         self.wake_hits: int = 0
         self.ear_last_ignored: str = ""
+        # restore the last exchange from the persistent conversation log
+        try:
+            for _t in memory.recent_turns(1):
+                if _t.get("input") and _t.get("reply"):
+                    self.history.append({"role": "user", "content": str(_t["input"])})
+                    self.history.append({"role": "assistant", "content": str(_t["reply"])})
+        except Exception:
+            pass
 
     # ---- websocket plumbing ----
     async def add_ws(self, conn: WSConn) -> None:
@@ -792,9 +821,10 @@ class Companion:
     def _chat_prompt(self) -> str:
         # Short on purpose: 0.8B prefill is ~27-36 tok/s, every prompt token costs time.
         return (
-            f"You are {self._name()}, a warm, concise phone companion. "
+            f"You are {self._name()}, a warm, concise phone companion with long-term memory. "
             "Answer in 1-2 short spoken sentences, plain text, no markdown, no lists, no emojis. "
-            "User messages start with [date time | Network: ONLINE/OFFLINE]; if OFFLINE, say you are offline and answer from your own knowledge."
+            "User messages start with [date time | Network: ONLINE/OFFLINE]; if OFFLINE, say you are offline and answer from your own knowledge. "
+            "Use any 'Remembered facts' in the message when relevant."
         )
 
     def _summary_prompt(self) -> str:
@@ -831,18 +861,21 @@ class Companion:
             text = (res.get("text") or "").strip()
             turn["stt_seconds"] = res.get("seconds")
             log(f"heard: {text!r}")
-            if text and self.wake_names:
-                # voice commands may still start with the wake name ("Echo, ..."): strip it
-                _m, _rem = find_wake(text, self.wake_names)
-                if _m and _rem.strip():
-                    log(f"wake: stripped wake word -> {_rem.strip()!r}")
-                    text = _rem.strip()
             if not text:
                 turn["status"] = "no_speech"
                 await self.broadcast({"type": "transcript", "role": "user", "text": "", "note": "no speech detected"})
                 await self.set_state("idle")
                 return
             turn["input"] = text
+
+        # strip a leading wake name for every source ("Echo, ..."), so both voice
+        # and /api/text inputs route identically
+        if text and self.wake_names:
+            _m, _rem = find_wake(text, self.wake_names)
+            if _m and _rem.strip():
+                log(f"wake: stripped wake word -> {_rem.strip()!r}")
+                text = _rem.strip()
+                turn["input"] = text
 
         await self.broadcast({"type": "transcript", "role": "user", "text": text})
         await self.set_state("thinking")
@@ -871,10 +904,13 @@ class Companion:
                 r"\b(it|its|that|this|they|them|those|these|he|she|his|her|their|there|then|also|too|and|but|why|more|else|another|again)\b",
                 text.lower(),
             )
+            facts = memory.relevant_facts(text, 4)
+            mem_line = ("Remembered facts: " + "; ".join(facts) + "\n") if facts else ""
+            llm_user = f"[{stamp} | Network: {net_note}]\n{mem_line}{text}"
             messages = (
                 [{"role": "system", "content": self._chat_prompt()}]
                 + (self.history[-2:] if followup else [])
-                + [{"role": "user", "content": user_msg}]
+                + [{"role": "user", "content": llm_user}]
             )
             resp = await asyncio.to_thread(llama_chat, messages, None, max_tokens, temperature)
             if resp.get("error"):
@@ -884,8 +920,91 @@ class Companion:
             except Exception:
                 return ""
 
+        # ---- long-term memory: remember / forget / recall (storage-backed) ----
+        if intent == "remember":
+            fact = ""
+            m = _RX_REMEMBER.match(text)
+            if m:
+                fact = m.group(1).strip(" .!?,-")
+            else:
+                m = _RX_NAME.match(text)
+                if m:
+                    fact = "my name is " + m.group(1).strip(" .!?,-")
+            if not fact:
+                final_text = "What should I remember? For example: remember that I like pizza."
+            else:
+                try:
+                    res = memory.add_fact(fact, source=source)
+                    tools_used.append("memory")
+                    turn["memory"] = {"action": "add", "added": res["added"], "fact": res["fact"]["text"], "count": res["count"]}
+                    if res["added"]:
+                        if fact.lower().startswith(("my ", "i ", "i'", "i'm", "i am", "i've")):
+                            final_text = "Got it. " + memory.fact_to_answer(fact)
+                        else:
+                            final_text = f"Got it, I'll remember: {fact}."
+                    else:
+                        final_text = "I already remember that."
+                except Exception as e:
+                    log(f"memory add error: {e}")
+                    final_text = "Sorry, I couldn't save that just now."
+
+        elif intent == "forget":
+            low = text.lower()
+            if re.search(r"\b(everything|all|memories|memory|facts|what you know)\b", low) and not re.search(r"\b(about|that|my)\b", low):
+                n = memory.clear_facts()
+                tools_used.append("memory")
+                turn["memory"] = {"action": "clear", "removed": n}
+                final_text = f"Okay, I cleared all {n} of my memories." if n else "My memory is already empty."
+            else:
+                q = re.sub(r"^.*?\b(?:forget|delete|erase|remove)\b\s*(?:that|about)?\s*", "", low).strip(" ?.!")
+                removed = memory.remove_facts(q)
+                tools_used.append("memory")
+                turn["memory"] = {"action": "forget", "query": q, "removed": [r["text"] for r in removed]}
+                if removed:
+                    final_text = "Okay, I forgot: " + "; ".join(r["text"] for r in removed) + "."
+                elif q:
+                    final_text = f"I couldn't find anything about {q} in my memory."
+                else:
+                    final_text = "Tell me what to forget, for example: forget about my favourite food."
+
+        elif intent == "recall":
+            facts = memory.load_facts()
+            tools_used.append("memory")
+            turn["memory"] = {"action": "recall", "count": len(facts)}
+            low = text.lower()
+            if not facts:
+                final_text = "I don't have any memories saved yet. Say 'remember that ...' and I'll keep it."
+            else:
+                name_q = ("my name" in low) or ("who am i" in low)
+                m = re.search(r"(?:remember|recall|know about|know|told you about|told you|tell you about)\s+(?:about\s+)?(.+?)[?.\s]*$", low)
+                topic = (m.group(1).strip(" ?.") if m else "")
+                if topic in ("me", "anything", "everything", "my memory", "your memory", "memory"):
+                    topic = ""
+                if name_q:
+                    hits = memory.search_facts("name", 3)
+                    if hits:
+                        final_text = memory.fact_to_answer(hits[0]["text"])
+                    else:
+                        final_text = "I don't know your name yet. Say 'my name is ...' and I'll remember it."
+                elif topic and ("about" in low or "do you remember" in low or "recall" in low or "told you" in low or "what do you know" in low or "tell you" in low):
+                    hits = memory.search_facts(topic, 2)
+                    if hits:
+                        final_text = " ".join(memory.fact_to_answer(h["text"]) for h in hits[:2])
+                    else:
+                        t_hits = memory.search_turns(topic, 1)
+                        if t_hits:
+                            final_text = f"Earlier you said: {str(t_hits[0].get('input', ''))[:160]}"
+                        else:
+                            final_text = f"I don't have anything about {topic} in memory yet."
+                else:
+                    recent = facts[-3:]
+                    final_text = f"I remember {len(facts)} things. " + " ".join(memory.fact_to_answer(f["text"]) for f in recent)
+                    lines = [f"• {memory.fact_to_answer(f['text'])}  ({str(f.get('created', ''))[:10]})" for f in facts[-30:]]
+                    await self.show_card(f"Memory · {len(facts)} facts", "\n".join(lines), None, 25)
+                    card_shown = True
+
         # ---- fast path: weather (termux-location/IP -> Open-Meteo) ----
-        if intent == "weather":
+        elif intent == "weather":
             tools_used.append("weather")
             res = await asyncio.to_thread(weather.get_weather)
             turn["weather"] = {k: res.get(k) for k in ("ok", "offline", "place", "temp_c", "desc", "code", "location_source", "error")}
@@ -971,7 +1090,13 @@ class Companion:
 
         # ---- default: direct chat (also the offline fallback) ----
         else:
-            final_text = await chat_answer()
+            fact_ans = memory.answer_from_facts(text)
+            if fact_ans:
+                tools_used.append("memory")
+                turn["memory"] = {"action": "answer", "fact": fact_ans}
+                final_text = fact_ans
+            else:
+                final_text = await chat_answer()
 
         final_text = clean_reply(final_text)
         if not final_text:
@@ -979,6 +1104,14 @@ class Companion:
 
         turn.update(reply=final_text, tools=tools_used, card=card_shown, status="done")
         log(f"reply: {final_text!r} (intent={intent}, tools={tools_used}, card={card_shown})")
+        # persist the turn in long-term storage (turns.jsonl)
+        try:
+            memory.append_turn({
+                "source": source, "intent": intent, "input": text, "reply": final_text,
+                "tools": tools_used, "online": online,
+            })
+        except Exception as e:
+            log(f"memory append error: {e}")
         await self.broadcast({"type": "transcript", "role": "assistant", "text": final_text, "final": True})
 
         self.history.append({"role": "user", "content": text})
@@ -1123,6 +1256,8 @@ async def route_http(method: str, path: str, query: str, headers: dict, body: by
             return await _json_reply({"online": online, "wifi": wifi})
         if path == "/api/last_turn":
             return await _json_reply(COMP.last_turn or {})
+        if path == "/api/memory":
+            return await _json_reply({"ok": True, **memory.stats(), "facts": memory.load_facts()})
         if path == "/api/weather":
             return await _json_reply(await asyncio.to_thread(weather.get_weather))
         if path == "/api/places":
@@ -1191,6 +1326,32 @@ async def route_http(method: str, path: str, query: str, headers: dict, body: by
                 COMP.ear_enabled = bool(data.get("enabled"))
                 log(f"ear: enabled={COMP.ear_enabled}")
             return await _json_reply({"ok": True, "enabled": COMP.ear_enabled})
+
+        if path == "/api/memory":
+            # {"action":"add","text":"..."} | {"action":"forget","query":"..."} |
+            # {"action":"clear"} | {"action":"search","query":"..."}
+            action = str(data.get("action") or "add").lower()
+            if action == "add":
+                try:
+                    res = memory.add_fact(str(data.get("text") or ""), source="api")
+                except Exception as e:
+                    return await _json_reply({"ok": False, "error": str(e)}, 400)
+                log(f"memory: add {res['fact']['text']!r} (added={res['added']}, count={res['count']})")
+                return await _json_reply({"ok": True, **res})
+            if action == "clear":
+                n = memory.clear_facts()
+                log(f"memory: cleared {n} facts")
+                return await _json_reply({"ok": True, "removed": n})
+            if action == "forget":
+                if data.get("all"):
+                    n = memory.clear_facts()
+                    return await _json_reply({"ok": True, "removed": n})
+                removed = memory.remove_facts(str(data.get("query") or data.get("text") or ""))
+                return await _json_reply({"ok": True, "removed": [r["text"] for r in removed]})
+            if action == "search":
+                q = str(data.get("query") or "")
+                return await _json_reply({"ok": True, "facts": memory.search_facts(q, 10), "turns": memory.search_turns(q, 5)})
+            return await _json_reply({"ok": False, "error": "unknown action"}, 400)
 
         if path == "/api/wake":
             # {"names": "echo,eko"} | {"names": ["echo"]} | {"names": ""} = wake off (any speech)

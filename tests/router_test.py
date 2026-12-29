@@ -49,6 +49,24 @@ ROUTER_CASES = [
     ("tell me about quantum computing", "search"),
     ("search for pizza recipes", "search"),
     ("price of bitcoin", "search"),
+    # long-term memory
+    ("remember that my favourite food is pizza", "remember"),
+    ("remember my name is Amine", "remember"),
+    ("my name is Amine", "remember"),
+    ("call me Sam", "remember"),
+    ("don't forget that I like tea", "remember"),
+    ("what do you remember?", "recall"),
+    ("what do you remember about my work", "recall"),
+    ("what do you know about me", "recall"),
+    ("what's my name?", "recall"),
+    ("what is my name", "recall"),
+    ("who am i", "recall"),
+    ("do you remember my favourite food", "recall"),
+    ("what did I tell you about my cat", "recall"),
+    ("forget everything", "forget"),
+    ("forget about my favourite food", "forget"),
+    ("clear your memory", "forget"),
+    ("delete memory", "forget"),
 ]
 
 WAKE_CASES = [

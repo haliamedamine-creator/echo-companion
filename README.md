@@ -26,7 +26,13 @@ Full-screen OLED eyes, a wake word ("Echo"), a zero-lag keyword router, local sp
 - **Rumble-proof voice detection** — every 0.25 s window is scored by RMS *and* high-frequency content (`hf_ratio = RMS(x[n]−x[n−1]) / rms`): speech 0.4–0.8, desk bumps / fan hum / low-frequency rumble 0.02–0.07 even when louder than your voice.
 - **Local STT / TTS** — whisper.cpp (`tiny.en` greedy 1.4–3.2 s gates the wake word, `base.en` transcribes the command); piper TTS with pipelined per-sentence (or per-clause) synthesis.
 - **Offline fallback** — connectivity is checked first: weather/places say they need a connection in ~10 ms, search falls back to a local LLM answer, chat answers locally — nothing crashes with Wi-Fi off.
-- **OLED eyes UI** — pure `#000000` page, Canvas-drawn eyes in **one fixed color** (cyan `#8fd3ff`) for every state; only the animation changes: **idle** (wandering gaze, micro-saccades, random quirks — glance left/right, look up/down, wink, squint, wide — single/double/slow blinks, and the eyes follow your finger), **listening** (wide eyes, sonar rings, pulsing focus halo, orbiting sparkle in the iris), **thinking** (squint, pondering left↔right gaze sweep, orbiting spinner arcs, bouncing thought dots), **speaking** (rhythmic bounce, 7-bar equalizer, pulsing sound arcs). Eyes open on boot and give a small scale "pop" on every state change. WebSocket auto-reconnect, tap-to-talk, tap-to-dismiss cards.
+- **OLED eyes UI** — pure `#000000` page, Canvas-drawn eyes in **one fixed color** (cyan `#8fd3ff`) for every state; only the animation changes:
+  - **idle** — wandering gaze, micro-saccades, breathing glow, finger/pointer tracking, single/double/slow blinks, and random quirks: glance left/right, look up/down, wink, squint, wide, head tilt left/right, cross-eyed peek, happy `⌒ ⌒` arcs, little hop, rapid left-right darts.
+  - **listening** — wide attentive eyes, sonar rings from each eye, pulsing focus halo, orbiting iris sparkle, animated double waveform below.
+  - **thinking** — squint, pondering left↔right gaze sweep, two orbiting spinner arcs + counter-rotating dotted orbit behind the eyes, bouncing thought dots above, drifting dust particles rising.
+  - **speaking** — rhythmic bounce, 7-bar equalizer, pulsing side sound arcs, bouncing iris sparkle, rising sparkle particles.
+  - **transitions** — eyes open on boot, scale "pop" + expanding ring flash on every state change, and a **happy `⌒ ⌒` afterglow** when a reply finishes speaking.
+  - WebSocket auto-reconnect, tap-to-talk, tap-to-dismiss cards.
 - **Zero Python dependencies** — the server is stdlib-only `asyncio` (HTTP + WebSocket on the same port) on Python 3.14 in Termux.
 
 ## How it works

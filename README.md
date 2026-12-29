@@ -5,17 +5,17 @@ Full-screen OLED eyes, a wake word ("Echo"), a zero-lag keyword router, local sp
 
 <p align="center">
   <img src="docs/screenshots/idle.png" width="220" alt="Idle eyes"> &nbsp;
-  <img src="docs/screenshots/states.png" width="480" alt="Listening / thinking / speaking states"> &nbsp;
+  <img src="docs/screenshots/states.png" width="560" alt="Idle / listening / thinking / speaking / happy / angry (red) states"> &nbsp;
   <img src="docs/screenshots/card.png" width="220" alt="Content card with corner eyes">
 </p>
 
-<p align="center"><em>idle · listening / thinking / speaking · content card (eyes shrink into the corner)</em></p>
+<p align="center"><em>idle · listening · thinking · speaking · happy · angry (red) · content card (eyes shrink into the corner)</em></p>
 
 ---
 
 ## Features
 
-- **Zero-lag intent router** — `server.py` classifies every request with deterministic keyword matching (`route_intent`: `weather | places | vision | search | chat`) and calls the right tool directly. No LLM tool-calling loop, no waiting for the model to decide. The LLM is only used for the final short chat reply, the 2-sentence search summary and the on-demand vision answer.
+- **Zero-lag intent router** — `server.py` classifies every request with deterministic keyword matching (`route_intent`: `angry | remember | recall | forget | weather | places | vision | search | chat`) and calls the right tool directly. No LLM tool-calling loop, no waiting for the model to decide. The LLM is only used for the final short chat reply, the 2-sentence search summary and the on-demand vision answer.
 - **Long-term memory (persistent storage)** — `tools/memory.py` stores facts in `memory/facts.json` (+ a human-readable `facts.md`) and an append-only log of every turn in `memory/turns.jsonl` on the phone's internal storage. *"Echo, remember that I like coffee"* / *"my name is Amine"* saves a fact; *"Echo, what do you remember?"*, *"what's my name?"*, *"do you remember my favourite food?"* recall it straight from storage in ~0.02 s (no LLM); *"forget about …"* / *"clear your memory"* removes facts. Remembered facts are injected into chat prompts when relevant, *"what's my …?"* questions are answered directly from memory, and the previous exchange is restored from `turns.jsonl` after a restart.
 - **Weather (≤ ~0.5 s)** — `tools/weather.py`: `termux-location` / IP location → **Open-Meteo** (free, no API key) → card with now / today / tomorrow + one spoken sentence.
 - **Nearby shops & places (~0.2–0.6 s)** — `tools/places.py`: location → **OpenStreetMap Overpass API** (free, no key) → distance-sorted list card + the closest 3 spoken. Query words pick the category (restaurants, cafés, pharmacies, ATMs/banks, supermarkets, fuel, hospitals, hotels, parking, gyms, post offices, or a generic shop mix).
@@ -26,11 +26,12 @@ Full-screen OLED eyes, a wake word ("Echo"), a zero-lag keyword router, local sp
 - **Rumble-proof voice detection** — every 0.25 s window is scored by RMS *and* high-frequency content (`hf_ratio = RMS(x[n]−x[n−1]) / rms`): speech 0.4–0.8, desk bumps / fan hum / low-frequency rumble 0.02–0.07 even when louder than your voice.
 - **Local STT / TTS** — whisper.cpp (`tiny.en` greedy 1.4–3.2 s gates the wake word, `base.en` transcribes the command); piper TTS with pipelined per-sentence (or per-clause) synthesis.
 - **Offline fallback** — connectivity is checked first: weather/places say they need a connection in ~10 ms, search falls back to a local LLM answer, chat answers locally — nothing crashes with Wi-Fi off.
-- **OLED eyes UI** — pure `#000000` page, Canvas-drawn eyes in **one fixed color** (cyan `#8fd3ff`) for every state; only the animation changes:
+- **OLED eyes UI** — pure `#000000` page, Canvas-drawn eyes in **one fixed color** (cyan `#8fd3ff`) for every normal state; only the animation changes:
   - **idle** — wandering gaze, micro-saccades, breathing glow, finger/pointer tracking, single/double/slow blinks, and random quirks: glance left/right, look up/down, wink, squint, wide, head tilt left/right, cross-eyed peek, happy `⌒ ⌒` arcs, little hop, rapid left-right darts.
   - **listening** — wide attentive eyes, sonar rings from each eye, pulsing focus halo, orbiting iris sparkle, animated double waveform below.
   - **thinking** — squint, pondering left↔right gaze sweep, two orbiting spinner arcs + counter-rotating dotted orbit behind the eyes, bouncing thought dots above, drifting dust particles rising.
   - **speaking** — rhythmic bounce, 7-bar equalizer, pulsing side sound arcs, bouncing iris sparkle, rising sparkle particles.
+  - **angry — THE EYES TURN RED (`#ff3e34`)** — insult Echo (*"you are stupid"*, *"shut up"*, *"I hate you"*, …) and it snaps back with a grumpy one-liner while the eyes burn red: furrowed V-shaped brows, narrowed inward-slanted glare, furious trembling, pulsing red aura, a pulsing anime-style anger mark, and red steam puffs rising. The red glare is held for 6 s after the grumpy reply, then cools down to cyan idle. The ear stays responsive — saying *"Echo"* even while it's fuming snaps it straight back to listening.
   - **transitions** — eyes open on boot, scale "pop" + expanding ring flash on every state change, and a **happy `⌒ ⌒` afterglow** when a reply finishes speaking.
   - WebSocket auto-reconnect, tap-to-talk, tap-to-dismiss cards.
 - **Zero Python dependencies** — the server is stdlib-only `asyncio` (HTTP + WebSocket on the same port) on Python 3.14 in Termux.
@@ -61,7 +62,7 @@ Full-screen OLED eyes, a wake word ("Echo"), a zero-lag keyword router, local sp
                  └──────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-**Turn lifecycle:** `idle → listening → thinking → speaking → idle`.
+**Turn lifecycle:** `idle → listening → thinking → speaking → idle`. Insults take the shortcut `thinking → angry → idle`: a canned grumpy reply (no LLM) is spoken with the eyes already RED, then the glare is held for `ANGRY_HOLD_S` (default 6 s) before cooling down; the wake word stays live the whole time.
 Voice: ear captures → wake gate → whisper → router → tool / short LLM call → card + pipelined piper TTS → idle. Tap-to-talk records a fixed 5 s clip and skips the wake gate.
 
 ### Zero-lag routing examples
@@ -71,6 +72,7 @@ Voice: ear captures → wake gate → whisper → router → tool / short LLM ca
 | *"Remember that my favourite food is pizza"* / *"my name is Amine"* | `remember` | facts.json | *"Got it. Your favourite food is pizza."* (~0.02 s, no LLM) |
 | *"What do you remember?"* / *"what's my name?"* / *"do you remember my favourite food"* | `recall` | facts.json + turns.jsonl | memory card + spoken list / *"Your name is Amine."* (~0.02 s) |
 | *"Forget about my favourite food"* / *"clear your memory"* | `forget` | facts.json | *"Okay, I forgot: my favourite food is pizza."* |
+| *"You are stupid"* / *"shut up"* / *"I hate you"* / *"nobody asked"* | `angry` | canned grumpy line (no LLM) | *"Hmph. That's not very nice."* spoken with **RED eyes** — brows, glare, shake, aura, anger mark, steam (~0.01 s + TTS; red held 6 s) |
 | *"Echo, what's the weather?"* / *"will it rain tomorrow"* | `weather` | Open-Meteo | *"It's 4 degrees and moderate drizzle in Vilnius, with a high of 5 and a low of 2, and a 100 percent chance of rain."* + 4-line card |
 | *"Find nearby restaurants"* / *"any pharmacy near me"* | `places` | Overpass | *"Closest restaurants: McDonald's (200 m), Neringa Restoranas (290 m), and 400 laipsnių (290 m)."* + 8-item card |
 | *"What do you see?"* / *"how many fingers am I holding"* | `vision` | camera 512 px + 0.8B vision | 1–2 sentence description + photo card |
@@ -114,7 +116,7 @@ echo-companion/
 │   └── search.py        # connectivity check + DuckDuckGo / Google News RSS / Wikipedia / Bing Images
 ├── tests/
 │   ├── gate_d.py        # WebSocket test: 4 eye states, show_card auto/manual hide, ping
-│   ├── router_test.py   # unit tests: route_intent, find_wake, _pick_camera (62 checks)
+│   ├── router_test.py   # unit tests: route_intent, find_wake, _pick_camera (81 checks)
 │   ├── memory_test.py   # unit tests: fact storage, search, answers, turn log (20 checks)
 │   ├── turn.py          # drive a text/voice turn and print the pipeline summary
 │   └── voice_e2e.py     # speaker→mic voice query end-to-end
@@ -210,7 +212,7 @@ Base URL `http://127.0.0.1:8080`.
 | POST | `/api/listen` | record `LISTEN_SECONDS` (default 5 s) → STT → turn |
 | POST | `/api/card` | `{"title","text","image_url","duration_s"}` — show card (eyes shrink to the corner) |
 | POST | `/api/hide_card` | hide the card now |
-| POST | `/api/state` | `{"state":"idle|listening|thinking|speaking"}` — force state (testing) |
+| POST | `/api/state` | `{"state":"idle|listening|thinking|speaking|angry"}` — force state (testing; `angry` auto-cools to idle after 6 s) |
 | POST | `/api/say` | `{"text":"..."}` — TTS only |
 | POST | `/api/search` | `{"query":"...", "want_image":false}` — raw search result |
 
@@ -232,6 +234,7 @@ Environment variables read by `server.py` (all optional):
 | `COMPANION_VAD_ROTATE` / `COMPANION_VAD_COOLDOWN` | `300` / `1.6` | idle stream rotation, pause after speaking |
 | `COMPANION_WAKE_WORD` | `echo` | comma-separated wake names/aliases; empty = wake word off |
 | `COMPANION_WAKE_WINDOW_S` / `COMPANION_WAKE_CHIME` | `10` / `1` | listening window after the name; chime on/off |
+| `COMPANION_ANGRY_HOLD_S` | `6` | seconds the RED angry eyes stay on after an angry reply, then cool down to idle |
 | `COMPANION_MEMORY_DIR` | `~/ai/companion/memory` | folder for `facts.json`, `facts.md`, `turns.jsonl` (persistent storage) |
 
 `llama-server` flags (see `scripts/start-server.sh`): `-c 2048 -np 1 -t 4 -tb 6 -fa on --reasoning off --cache-reuse 256 --image-max-tokens 1024 --host 127.0.0.1 --port 8081 --no-webui`.
@@ -243,6 +246,8 @@ Environment variables read by `server.py` (all optional):
 | Weather | **0.40 s** cold location · **0.01 s** cached | Open-Meteo + IP location, no LLM |
 | Nearby places | **0.22–0.6 s** | Overpass API, no LLM |
 | Long-term memory: remember / recall / forget | **0.01–0.03 s** (~0.2 s list with card) | facts.json on internal storage, no LLM |
+| Angry reply (insult) | **0.01 s** (+ TTS) | canned grumpy line, no LLM; RED eyes held 6 s after the reply |
+| Echo Kiosk one-tap launch (warm / cold) | **1 s** / **8 s** | launch.sh → fullscreen WebView shell, no URL bar |
 | Chat with a remembered fact (*"Suggest a dessert after my favourite food"*) | ~5 s | relevant facts injected into the prompt → *"After your pizza, try a chocolate fondant…"* |
 | Offline weather / places | **0.01 s** | connectivity cached → instant spoken message |
 | Chat reply (*"What is 12 times 12?"*) | **2–4 s** (identical repeat: 1.1 s) | 114-token prompt at ~35 tok/s prefill + ~14 tok/s generation |
@@ -271,18 +276,20 @@ python ~/ai/companion/tools/places.py "nearby pharmacy"          # raw places JS
 python ~/ai/companion/tools/memory.py list                       # stored facts + stats
 python -u ~/ai/companion/tests/turn.py text "Remember that I like coffee"
 python -u ~/ai/companion/tests/turn.py text "What do you remember?"
-python ~/ai/companion/tests/router_test.py                       # router/wake/camera unit tests
+python ~/ai/companion/tests/router_test.py                       # router/wake/camera unit tests (81 checks)
 python ~/ai/companion/tests/memory_test.py                       # memory storage unit tests
+python -u ~/ai/companion/tests/turn.py text "you are stupid"     # routes to angry -> RED eyes, grumpy reply
 python ~/ai/companion/tools/audio.py selftest 3                  # record → STT → piper → play
 python ~/ai/companion/tools/camera.py 512 1                      # capture, resize, <300 KB check
 python ~/ai/companion/tools/search.py --check                    # connectivity
 ```
 
-Verified: router intent tests (30/30), weather card + speech, nearby restaurants/pharmacies, search summary, front-camera vision at 512 px, offline fallbacks (Wi-Fi off: weather/places instant message, search/chat local answers), hands-free wake word → weather with card + TTS, WebSocket state/card test, crash-buffer clean.
+Verified: router/wake/camera unit tests (81/81 incl. 15 angry insults + 4 non-insults), angry mood end-to-end (insult → grumpy TTS reply with RED eyes → 6 s glare hold → idle, ear still responsive; `/api/state angry` auto-cools), weather card + speech, nearby restaurants/pharmacies, search summary, front-camera vision at 512 px, offline fallbacks (Wi-Fi off: weather/places instant message, search/chat local answers), hands-free wake word → weather with card + TTS, WebSocket state/card test, crash-buffer clean.
 
 ## Design notes
 
-- **Zero-lag routing:** the old design let the 2B model choose tools over 2–3 LLM rounds (25–80 s per turn). Now a deterministic regex router picks `remember / recall / forget / weather / places / vision / search / chat` in microseconds and only uses the LLM where language is actually needed — memory, weather and places never touch the LLM at all.
+- **Zero-lag routing:** the old design let the 2B model choose tools over 2–3 LLM rounds (25–80 s per turn). Now a deterministic regex router picks `angry / remember / recall / forget / weather / places / vision / search / chat` in microseconds and only uses the LLM where language is actually needed — angry reactions, memory, weather and places never touch the LLM at all.
+- **Angry mood (red eyes):** insults matched by `_RX_ANGER` (checked first in `route_intent`; requires "you're/you are/ur" or an article/noun form like "you idiot", so *"what do you mean"* doesn't false-trigger) skip the LLM entirely: a random grumpy one-liner is spoken with the WebSocket state set to `angry`, which turns the eyes red in the UI (the only state where the colour changes). `_arm_calm_down()` holds the glare for `ANGRY_HOLD_S` after speech and then goes back to idle; the hold timer is cancelled while TTS is still playing so the eyes never flicker back to cyan mid-sentence. In the ear loop `angry` behaves like `idle` (wake word still works while Echo is fuming).
 - **Long-term memory on storage:** `memory/facts.json` is written atomically (tmp + rename) with a human-readable `facts.md` mirror; `memory/turns.jsonl` is an append-only log of every completed turn (trimmed to the newest half beyond 5000 lines). Fact retrieval is a stopword-filtered keyword-overlap score (no embeddings, no extra deps). *"What's my …?"* questions whose content words all appear in one fact are answered directly; other chat prompts get up to 4 relevant facts as `Remembered facts: …`; the previous exchange is reloaded from `turns.jsonl` on startup.
 - **Qwen3.5-0.8B instead of 2B:** prefill jumps from ~14 to ~26–36 tok/s and generation from ~6.8 to ~14.4 tok/s, with the mmproj vision projector working unchanged. `-fa on` and `--reasoning off` keep it light; `--cache-reuse 256` reuses identical prompt prefixes (a repeated chat prompt processes 4 tokens instead of 114).
 - **Location on a de-Googled phone:** LineageOS has no `network` location provider, `termux-location -p passive/gps` times out indoors, so `location.py` gets coordinates from IP geolocation (ipwho.is → ip-api.com) first and only then tries `termux-location` (passive, then GPS). Cached 10 minutes. `ACCESS_BACKGROUND_LOCATION` is granted to Termux:API so the termux-location fallback is allowed to run.

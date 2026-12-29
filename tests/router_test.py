@@ -67,6 +67,27 @@ ROUTER_CASES = [
     ("forget about my favourite food", "forget"),
     ("clear your memory", "forget"),
     ("delete memory", "forget"),
+    # angry (insults -> grumpy reply + RED eyes, deterministic, no LLM)
+    ("you are stupid", "angry"),
+    ("you're so dumb", "angry"),
+    ("you are such an idiot", "angry"),
+    ("you're the worst", "angry"),
+    ("you are not helpful", "angry"),
+    ("you idiot", "angry"),
+    ("shut up", "angry"),
+    ("I hate you", "angry"),
+    ("nobody asked", "angry"),
+    ("you suck", "angry"),
+    ("you're useless", "angry"),
+    ("fuck you", "angry"),
+    ("screw you", "angry"),
+    ("go to hell", "angry"),
+    ("I will uninstall you", "angry"),
+    # not insults (must not trigger the angry state)
+    ("what do you mean", "search"),
+    ("you are welcome", "chat"),
+    ("i love you", "chat"),
+    ("you are amazing", "chat"),
 ]
 
 WAKE_CASES = [

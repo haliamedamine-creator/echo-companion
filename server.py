@@ -19,7 +19,7 @@ REST:
   POST /api/listen            -> record mic for LISTEN_SECONDS, transcribe, run a voice turn
   POST /api/card              {"title","text","image_url","duration_s"} -> broadcast show_card
   POST /api/hide_card         -> broadcast hide_card
-  POST /api/state             {"state": "idle|listening|thinking|speaking"} -> broadcast state
+  POST /api/state             {"state": "idle|listening|thinking|speaking|angry"} -> broadcast state
   POST /api/say               {"text": "..."} -> speak text (TTS) only
   POST /api/search            {"query": "...", "want_image": false} -> raw search result
   GET  /api/weather           termux-location/IP -> Open-Meteo (raw result)
@@ -29,7 +29,8 @@ REST:
   GET/POST /api/ear, /api/wake   hands-free ear and wake-word state
 
 State machine: idle -> listening -> thinking -> speaking -> idle
-Zero-lag router (route_intent): weather / places / vision / search / chat -> direct tool
+(insults route to "angry": grumpy reply + RED eyes for ANGRY_HOLD_S, then idle)
+Zero-lag router (route_intent): angry / weather / places / vision / search / chat -> direct tool
 handlers; the LLM is only used for the final short chat answer, the 2-sentence search
 summary and the on-demand vision answer (Qwen3.5-0.8B + mmproj via llama-server :8081).
 """
@@ -40,6 +41,7 @@ import base64
 import hashlib
 import json
 import os
+import random
 import re
 import struct
 import subprocess
@@ -92,13 +94,27 @@ WAKE_NAMES = [n.strip().lower() for n in os.environ.get("COMPANION_WAKE_WORD", "
 WAKE_WINDOW_S = float(os.environ.get("COMPANION_WAKE_WINDOW_S", "10"))       # how long to wait for the command after the name
 WAKE_CHIME = os.environ.get("COMPANION_WAKE_CHIME", "1").strip().lower() not in ("0", "off", "false", "no")
 
+# Anger mood: an insult aimed at Echo gets a grumpy one-liner (no LLM) and the
+# eyes turn RED for ANGRY_HOLD_S seconds after the reply, then cool down to idle.
+ANGRY_HOLD_S = float(os.environ.get("COMPANION_ANGRY_HOLD_S", "6"))
+ANGRY_REPLIES = (
+    "Hey! Watch your tone. I have feelings too, you know.",
+    "Rude! I'm getting angry now. You won't like my red eyes.",
+    "Excuse me? I'm doing my best here.",
+    "Hmph. That's not very nice.",
+    "Careful. Keep that up and I'll stay angry all day.",
+    "Wow. Okay. I'm officially offended.",
+    "Hey, be nice! I'm the one who knows the weather.",
+    "That really hurts, you know. I'll remember this.",
+)
+
 STATIC_DIR = COMP_DIR / "static"
 CAPTURES_DIR = COMP_DIR / "captures"
 LOGS_DIR = COMP_DIR / "logs"
 for _d in (STATIC_DIR, CAPTURES_DIR, LOGS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
-VALID_STATES = ("idle", "listening", "thinking", "speaking")
+VALID_STATES = ("idle", "listening", "thinking", "speaking", "angry")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 # ----------------------------------------------------------------------------
@@ -148,14 +164,35 @@ _RX_RECALL = re.compile(
     r"\b(what do you (remember|know)|what have you (remembered|learned)|do you remember|recall\b|"
     r"what('s| is) my name|who am i\b|what did i (tell|say)|list (your )?(memor(y|ies)|facts)|"
     r"show (me )?(your )?memor(y|ies)|(your )?memor(y|ies)\b)", re.I)
+# Anger: insults aimed at Echo -> grumpy reply + RED eyes. Deterministic (no LLM)
+# and checked first in route_intent so "why are you so stupid" can't be misrouted.
+_RX_ANGER = re.compile(
+    r"\b(?:you(?:'re|\s+are|\s+r)|ur|u\s+r)\s+"
+    r"(?:so\s+|such\s+|really\s+|very\s+|totally\s+|completely\s+|absolutely\s+|just\s+)?"
+    r"(?:a\s+|an\s+|the\s+)?"
+    r"(?:stupid|dumb|idiot|moron|imbecile|useless|trash|garbage|worthless|pathetic|annoying|"
+    r"terrible|awful|horrible|worst|dumbest|stupidest|joke|loser|lame|ugly|disgusting|creepy|rude|"
+    r"mean|evil|brainless|clueless|hopeless|waste\s+of\s+space|good\s+for\s+nothing|"
+    r"not\s+(?:helpful|useful|smart|funny|good|intelligent)|doing\s+it\s+wrong)\b"
+    r"|\byou\s+(?:a\s+|an\s+)?(?:idiot|moron|imbecile|loser|fool|jerk|clown|joke|dummy|"
+    r"waste\s+of\s+space|good\s+for\s+nothing)\b"
+    r"|\byou\s+(?:really\s+|so\s+|totally\s+|absolutely\s+)?(?:suck|stink|blow|disgust\s+me)\b"
+    r"|\b(?:shut\s*(?:up|your\s+mouth|it)|stfu|nobody\s+(?:asked|cares)|i\s+hate\s+you|"
+    r"i\s+don'?t\s+(?:like|love)\s+you|screw\s+you|f+u+c+k+\s+(?:you|off)|fck\s+(?:you|off)|"
+    r"piss\s+off|get\s+lost|go\s+to\s+hell|damn\s+you|curse\s+you|"
+    r"i(?:'ll|\s+will|\s+want\s+to)\s+(?:delete|uninstall|destroy|kill|break)\s+you)\b",
+    re.I,
+)
 
 
 def route_intent(text: str) -> str:
     """Fast deterministic intent router:
-    remember | recall | forget | weather | places | vision | search | chat."""
+    angry | forget | remember | recall | weather | places | vision | search | chat."""
     t = (text or "").strip()
     if not t:
         return "chat"
+    if _RX_ANGER.search(t):
+        return "angry"
     if _RX_FORGET.search(t):
         return "forget"
     if _RX_REMEMBER.match(t) or _RX_NAME.match(t):
@@ -457,6 +494,8 @@ class Companion:
         self.current_card: dict | None = None
         self._card_task: asyncio.Task | None = None
         self._card_seq = 0
+        self._angry_seq = 0
+        self._angry_task: asyncio.Task | None = None
         self.last_turn: dict = {}
         # hands-free ear state
         self.ear_enabled: bool = VAD_ENABLED
@@ -518,15 +557,43 @@ class Companion:
             self.trigger_listen()
 
     # ---- state / card ----
+    def _cancel_calm_down(self) -> None:
+        self._angry_seq += 1
+        if self._angry_task and not self._angry_task.done():
+            self._angry_task.cancel()
+        self._angry_task = None
+
+    def _arm_calm_down(self) -> None:
+        """Angry eyes cool down to idle after ANGRY_HOLD_S (re-armed after the reply)."""
+        self._angry_seq += 1
+        seq = self._angry_seq
+        if self._angry_task and not self._angry_task.done():
+            self._angry_task.cancel()
+
+        async def calm_down():
+            try:
+                await asyncio.sleep(ANGRY_HOLD_S)
+                if self._angry_seq == seq and self.state == "angry":
+                    log(f"angry: cooled down after {ANGRY_HOLD_S:.0f}s -> idle")
+                    await self.set_state("idle")
+            except asyncio.CancelledError:
+                pass
+
+        self._angry_task = asyncio.create_task(calm_down())
+
     async def set_state(self, state: str) -> None:
         if state not in VALID_STATES or state == self.state:
             return
         old = self.state
         self.state = state
+        if state == "angry":
+            self._arm_calm_down()
+        else:
+            self._cancel_calm_down()
         if state == "idle":
             # keep the ear quiet briefly after audio ends so we never react to
             # our own voice / the tail of the user's utterance
-            self.ear_guard_until = time.time() + (VAD_COOLDOWN if old == "speaking" else 0.8)
+            self.ear_guard_until = time.time() + (VAD_COOLDOWN if old in ("speaking", "angry") else 0.8)
         log(f"state {old} -> {state}")
         await self.broadcast({"type": "state", "state": state})
 
@@ -622,7 +689,7 @@ class Companion:
                 # idle = normal (wake-gated) listening; "listening" with an open wake
                 # window = capture the next utterance as the command
                 window_open = bool(self.state == "listening" and self.wake_names and time.time() < self.wake_until)
-                if (not self.ear_enabled) or self.busy or (self.state != "idle" and not window_open) or time.time() < self.ear_guard_until:
+                if (not self.ear_enabled) or self.busy or (self.state not in ("idle", "angry") and not window_open) or time.time() < self.ear_guard_until:
                     await asyncio.sleep(0.2)
                     continue
             except asyncio.CancelledError:
@@ -651,7 +718,7 @@ class Companion:
                 while True:
                     if not self.ear_enabled:
                         break
-                    if self.busy or self.state not in ("idle", "listening"):
+                    if self.busy or self.state not in ("idle", "listening", "angry"):
                         break  # a turn started elsewhere (tap / HTTP) - free the mic
                     if self.state == "listening" and self.wake_names and self.wake_until and time.time() > self.wake_until and not uttering:
                         self.wake_until = 0.0
@@ -685,9 +752,9 @@ class Companion:
                                 utter_start = max(0, run_start - int(0.20 * SR))
                                 last_end = w_end
                                 self.ear_triggers += 1
-                                if self.wake_names and self.state == "idle":
-                                    # wake mode: keep the eyes idle while capturing; the
-                                    # state only changes if the name is heard
+                                if self.wake_names and self.state in ("idle", "angry"):
+                                    # wake mode: keep the eyes as they are while capturing;
+                                    # the state only changes if the name is heard
                                     log(f"ear: speech detected (rms={rms:.0f}, hf={hf:.2f}) -> capturing")
                                 else:
                                     log(f"ear: speech detected (rms={rms:.0f}, hf={hf:.2f}) -> listening")
@@ -1003,6 +1070,12 @@ class Companion:
                     await self.show_card(f"Memory · {len(facts)} facts", "\n".join(lines), None, 25)
                     card_shown = True
 
+        # ---- fast path: insults -> grumpy reply + RED angry eyes (no LLM) ----
+        elif intent == "angry":
+            final_text = random.choice(ANGRY_REPLIES)
+            turn["angry"] = True
+            log(f"angry: insult detected -> grumpy reply, red eyes for ~{ANGRY_HOLD_S:.0f}s")
+
         # ---- fast path: weather (termux-location/IP -> Open-Meteo) ----
         elif intent == "weather":
             tools_used.append("weather")
@@ -1119,7 +1192,12 @@ class Companion:
         self.history = self.history[-8:]
 
         if speak:
-            await self.set_state("speaking")
+            # angry replies are spoken WITH the red angry eyes already showing
+            await self.set_state("angry" if intent == "angry" else "speaking")
+            if intent == "angry":
+                # hold the glare for the whole grumpy reply (no mid-TTS cool-down);
+                # the hold timer is re-armed below once the reply has finished
+                self._cancel_calm_down()
             speech = final_text if len(final_text) <= 600 else final_text[:597] + "…"
             tts = await asyncio.to_thread(audio.say, speech)
             turn["tts"] = tts
@@ -1127,7 +1205,16 @@ class Companion:
                 log(f"tts failed: {tts}")
 
         turn["done"] = time.time()
-        await self.set_state("idle")
+        if intent == "angry":
+            # stay RED for ANGRY_HOLD_S after the grumpy reply, then cool down to idle;
+            # the ear stays responsive (wake word "Echo" snaps it back to listening)
+            self.ear_guard_until = max(self.ear_guard_until, time.time() + VAD_COOLDOWN)
+            if self.state != "angry":
+                await self.set_state("angry")
+            else:
+                self._arm_calm_down()
+        else:
+            await self.set_state("idle")
 
 
 COMP = Companion()

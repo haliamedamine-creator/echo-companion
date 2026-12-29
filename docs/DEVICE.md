@@ -19,97 +19,122 @@ Everything here was measured on the reference device. Numbers are medians of a f
 
 | Role | File | Size |
 |---|---|---|
-| LLM (Q4_K_M) | `Qwen3.5-2B-Q4_K_M.gguf` (unsloth/Qwen3.5-2B-GGUF) | 1,280,835,840 B |
-| Vision projector | `mmproj-F16.gguf` | 668,227,264 B |
+| LLM (Q4_K_M) | `Qwen3.5-0.8B-Q4_K_M.gguf` (unsloth/Qwen3.5-0.8B-GGUF) | 532,517,120 B |
+| Vision projector | `mmproj-08B-F16.gguf` (from the same repo, `mmproj-F16.gguf`) | 204,987,232 B |
 | STT commands | `ggml-base.en.bin` (whisper.cpp) | 147,964,211 B |
 | STT wake gate | `ggml-tiny.en.bin` (whisper.cpp) | 77,704,715 B |
 | TTS voice | `en_US-lessac-medium.onnx` + `.onnx.json` (piper) | 63.2 MB |
 
-RAM with llama-server loaded: ~2.6–2.9 GiB available (llama ~2.5 GB used incl. mmproj). Whisper and piper are transient processes; peak use during a voice turn stays within the free headroom — no OOM kills observed.
+The previous brain — `Qwen3.5-2B-Q4_K_M.gguf` (1.28 GB) + `mmproj-F16.gguf` (668 MB) — is still on disk and can be swapped back into `scripts/start-server.sh` for better answer quality at roughly half the speed.
+
+RAM with llama-server (0.8B) + companion running: **~2.8 GiB available** of 5.5 GiB.
 
 ## Benchmarks
 
-### llama.cpp threads (Q4_K_M, `llama-bench`, pp64 / tg32 tok/s)
+### llama-server (Qwen3.5-0.8B Q4_K_M, `-c 2048 -np 1 -t 4 -tb 6 -fa on --reasoning off --cache-reuse 256`, CPU-only)
 
-| Threads | Prompt (pp64) | Generation (tg32) |
+| Metric | 0.8B (current) | 2B (previous) |
 |---|---|---|
-| **4** | 13.18 | **6.73** |
-| 6 | 14.07 | 6.26 |
-| 8 | 14.81 | 5.79 |
+| Prompt processing (prefill) | **26–36 tok/s** | 13–14 tok/s |
+| Generation | **14.4 tok/s** | 5.8–6.8 tok/s |
+| Model load → `/health` ok | ~4 s | ~5 s |
+| Chat prompt (114 tok) | 3.3 s | ~8–12 s warm |
+| Identical repeated prompt | 4 new tokens (cache hit) + gen | similar with `--cache-reuse` |
 
-Chosen: `-t 4 -tb 6` (generation is the bottleneck; big-core-only wins on this SoC).
+Thread tuning (from the 2B `llama-bench` run, pp64 / tg32 tok/s): 4 threads 13.18 / **6.73** · 6 threads 14.07 / 6.26 · 8 threads 14.81 / 5.79 → big cores only, `-t 4 -tb 6`.
 
-### Latency budget
+### End-to-end latency (text turns, no TTS)
 
-| Stage | Measurement |
+| Path | Measured | Breakdown |
+|---|---|---|
+| **Weather** (`route_intent → weather`) | **0.40 s** cold location, **0.01 s** cached | IP geolocation (ipwho.is ~0.3 s) + Open-Meteo (~0.1 s); no LLM |
+| **Places** (`route_intent → places`) | **0.22–0.6 s** | Overpass API query + sort; no LLM |
+| **Chat** (*"What is 12 times 12?"*) | **2–4 s** (identical repeat 1.1 s) | 114-token prompt × ~35 tok/s + 13 tokens × 14.6 tok/s |
+| **Chat** (*"Tell me a joke"*) | **2 s** | 40-token prompt + 15 tokens gen |
+| **Search + summary** (*"What is the capital of Australia?"*) | **7–9 s** | DuckDuckGo fetch ~1.5 s + 218-token summary prompt (6.1 s) + 8 tokens gen (0.5 s) |
+| **Vision** (512 px, ~330 image tokens) | **17–20 s** | 397-token prompt (15.3 s @ 26 tok/s) + 24 tokens gen (1.6 s) + camera 1–2 s |
+| **Offline weather / places** | **0.01 s** | connectivity check cached → instant spoken message |
+| **Offline search** → local chat answer | ~2.2 s | 0.8B direct chat |
+
+Voice adds: wake gate whisper `tiny.en` 1.4–3.2 s per utterance (greedy), command whisper `base.en` 6–8 s (4–6 s utterance, `-nf`), piper synthesis ~0.6× realtime (pipelined per sentence / comma clause: first audio 1.5–3.1 s for a multi-clause reply). A complete wake-word → weather → spoken reply turn measured **~19 s** end-to-end (STT 8.3 s, weather 0.4 s, TTS synth ~3–4 s, playback 7.0 s).
+
+### Vision image tokens
+
+| Image | Image tokens | 2B time | 0.8B time |
+|---|---|---|---|
+| full-res camera photo (~4 MB) | >2048 → 400 error | — | — |
+| 640 px | ~587 | ~70 s | (too slow) |
+| 512 px (current default) | ~330 | — | **~17–20 s** total |
+| 448 px | ~296 | 37 s | ~12–14 s |
+
+Client-side ffmpeg downscaling is mandatory (the server's image token grid scales with pixel count).
+
+## Verification record
+
+| Check | Result |
 |---|---|
-| llama-server generation | 5.8–6.8 tok/s (≈150–180 ms/token) |
-| llama-server prompt processing | 13–14 tok/s |
-| LLM round 1, cold prefix (~700 tok incl. system+tools) | ~52 s |
-| LLM round 1, warm (prefix cached; ~150 new tok) | ~12 s |
-| LLM tool round (search results fed back, ~250 new tok) | ~19 s |
-| Whisper `base.en`, 4–6 s utterance (`-t 4 -nt -l en -nf`) | 6–8 s |
-| Whisper `tiny.en`, greedy (`-nf -bs 1 -bo 1`) | 1.4–3.2 s |
-| VAD onset detection | 0.5–0.75 s of speech (2–3 windows of 0.25 s) |
-| Utterance finalisation after you stop talking | 0.9 s silence + ~0.1–0.3 s slice |
-| Piper synthesis | ~0.6× realtime per sentence; first audio 2.7–3.8 s on a 2-sentence reply (pipelined) |
-| Vision, 448 px (≈296 image tokens) | ~32.8 s prompt + ~4.4 s generation ≈ 37 s |
-| Vision, 640 px (≈587 image tokens) | ~70.5 s — too slow, hence 448 px client-side downscale |
-| Full-res camera photo (~4 MB) | exceeds the 2048-token context → 400 error; must be downscaled first |
-
-End-to-end voice turns (wake word → spoken reply): simple local answer **~20–35 s**, web-search answer **~50–80 s**, camera/vision answer **~70–95 s**.
-
-## Verification gates (all passed)
-
-| Gate | What was verified |
-|---|---|
-| **A** | llama-server on `:8081`, `-c 2048 -t 4`: text smoke 6.4 s; 448 px vision smoke 36.2 s; `free -h` ≈ 2.8 GiB available, no OOM. |
-| **B** | `tools/audio.py selftest 3`: record 3 s → ffmpeg → whisper → piper (4.4 s speech) → `termux-media-player`, exit 0. |
-| **C** | `tools/camera.py 640 0|1`: 640×854 JPEG, 8.3 KB / 13.2 KB (both < 300 KB). |
-| **D** | `tests/gate_d.py`: all four eye states cycled over WebSocket, `show_card` auto-hide after 2.51 s, manual `hide_card`, ping/pong. |
-| **E** | Online: real voice query (spoken through the speaker → whisper) → `web_search` → grounded reply + card + piper TTS. Offline (Wi-Fi + data off): `online=false` → local answer ("Canberra … 144 … I am offline"). |
-
-Functional checks after the final changes: wake word *"Echo."* → chime + 10 s window → *"What is the capital of France?"* → *"The capital of France is Paris."*; one-breath *"Echo, what is two plus two?"* → input *"what is 2 plus 2?"* → *"2 plus 2 equals 4."*; non-wake speech *"The quick brown fox…"* → silently ignored; *"Look at me and tell me what you see."* → `camera="front"` id 1; *"switch to the rear camera…"* → `camera="rear"` id 0.
+| Router unit tests (30 phrases) | 30/30 intents correct (`weather` / `places` / `vision` / `search` / `chat`) |
+| Weather | *"What is the weather?"* → intent `weather`, card + *"It's 4 degrees and moderate drizzle in Vilnius, with a high of 5 and a low of 2, and a 100 percent chance of rain."* |
+| Places | *"Find nearby restaurants"* → *"Closest restaurants: McDonald's (200 m), Neringa Restoranas (290 m), and 400 laipsnių (290 m)."* + 8-item card; *"nearby pharmacy"* → Camelia 290 m, Gamybinė vaistinė 350 m, Lukiškių vaistinė 440 m + card |
+| Search | *"What is the capital of Australia?"* → DuckDuckGo 3 results (+ image) → *"The capital of Australia is Canberra."* + card |
+| Vision | *"What do you see?"* → `camera=front id=1`, 512 px capture, vision answer + photo card |
+| Chat | *"What is 12 times 12?"* → *"12 times 12 equals 144."* (4 s, repeat 1.1 s); *"Tell me a joke"* → 2 s |
+| Offline (Wi-Fi + data off) | weather → *"I'm offline right now, so I can't check the weather…"* (0.01 s); places → offline message; *"What is the capital of Australia?"* → *"Australia's capital is Canberra."* (local, 2.2 s); math → correct |
+| Voice E2E (speaker → mic) | *"Echo, what's the weather?"* → wake stripped → intent `weather` → card + piper TTS (6.98 s speech), ~19 s total |
+| Hands-free ear (earlier) | *"Echo."* → chime + 10 s window → *"What is the capital of France?"* → *"Paris."*; *"Echo, what is two plus two?"* → *"2 plus 2 equals 4."*; non-wake speech ignored |
+| WebSocket / UI | 4 eye states, `show_card` auto-hide 2.5 s, manual hide, ping/pong; screenshots in `docs/screenshots/` |
+| TTS pipelining | 2-sentence reply: first audio 2.66–3.8 s; long single sentence split at commas: first audio 3.11 s for a 7.2 s reply |
+| Crashes | logcat crash buffer clean since the Termux:API hardening (see below) |
 
 ## Engineering notes (what broke and how it was fixed)
 
-### 1. The ear: from clips → one continuous Ogg/Opus stream
+### 1. Zero-lag router (v3 architecture)
 
-- **Clip + extra splice (v1)**: `termux-microphone-record` records m4a; the VAD listened in 1.4 s clips and on speech appended a second 4 s recording. A continuous-tone test showed **0.6–0.9 s of dead air at the splice** (each plugin recording also starts with ~0.27 s of silence) — words like *"fingers"* and *"is it"* vanished. m4a cannot be read while recording (`moov atom not found`).
-- **Fix (v2)**: `-e opus -f live.ogg` writes **Ogg pages progressively**, which ffmpeg *can* decode while the file grows (verified live: 2.12 s → 3.68 s → final 5.20 s). `OggStreamReader` parses complete pages, prepends the OpusHead/OpusTags header and decodes only the new pages via `ffmpeg -f ogg -i pipe:0 -f s16le -`. One long recording holds the whole utterance; on 0.9 s of trailing silence the utterance is sliced from the PCM buffer. Zero gaps, ~4–5 s faster per turn.
+The v1/v2 pipeline let the LLM pick tools (`camera_capture`, `web_search`, `show_card`) over up to 3 rounds — 25–80 s per turn and occasional wrong tool choices. v3 replaces that with `route_intent(text)` in `server.py`: ordered regex matching → `weather`, `places`, `vision`, `search`, else `chat`. Weather and places never call the LLM. Chat/summary/vision prompts were shortened to cut prefill (0.8B prefill is ~30 tok/s, so every 30 tokens ≈ 1 s). Follow-up history is only attached to chat messages that look like follow-ups (pronouns, "and", "why", "more", …), keeping normal chat prompts at ~100 tokens.
 
-### 2. Voice activity detection: rms + high-frequency ratio
+### 2. Location on a de-Googled phone
 
-Room floor is ~30–180 RMS; speech is 500–7000+. But desk bumps/Termux thumps reach 360–860 RMS and a loud low-frequency rumble hit RMS 3400+ (whisper transcribed it as "(thunder rumbling)"). Per 0.25 s window:
+`termux-location -p network` fails (`provider "network" does not exist` — no Google network location provider), `-p passive` hangs until timeout (no last-known fix), and `-p gps` returned nothing in 10 s indoors. `ACCESS_BACKGROUND_LOCATION` was granted to `com.termux.api` via `pm grant` so `termux-location` is at least allowed to run. `tools/location.py` therefore tries **IP geolocation first** (ipwho.is HTTPS → ip-api.com HTTP fallback; ipapi.co was rate-limited), then `termux-location -p passive` (1.5 s), then `-p gps` (4 s), and caches the result for 10 minutes. Cold weather call: 0.40 s (vs 3.1 s when `passive` was probed first).
+
+### 3. Weather — Open-Meteo
+
+`https://api.open-meteo.com/v1/forecast` with `current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m,is_day` and `daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=2&timezone=auto`. WMO codes mapped to short descriptions (0 clear sky … 95 thunderstorm). Place name comes from the IP-geo city or Nominatim reverse geocoding.
+
+### 4. Nearby places — Overpass API
+
+- The main endpoint `https://overpass-api.de/api/interpreter` returns **406 Not Acceptable** unless a `User-Agent` header is sent (curl without UA fails; with UA it works). `places.py` sends `User-Agent: EchoCompanion/1.0 (Termux; Android)` and falls back to `https://overpass.kumi.systems/api/interpreter`.
+- Query text maps to OSM filters: restaurants, cafés, pharmacy, ATM/bank, supermarket, fuel, hospital/clinic, hotel, parking, gym, post office, or a generic shop+amenity mix for "nearby shops".
+- Radius 1200 m (retries with 3000 m if fewer than 3 named results), haversine distance, dedupe by name, top 8 on the card, top 3 spoken with distances and (when tagged) street addresses. Data © OpenStreetMap contributors.
+
+### 5. The ear: from clips → one continuous Ogg/Opus stream
+
+- **Clip + extra splice (v1)**: m4a is unreadable while recording (`moov atom not found`); the splice between the 1.4 s detection clip and the appended 4 s recording had **0.6–0.9 s of dead air** — words like *"fingers"* and *"is it"* vanished.
+- **Fix (v2)**: `-e opus -f live.ogg` writes Ogg pages progressively, which ffmpeg *can* decode while the file grows. `OggStreamReader` parses complete pages, prepends the OpusHead/OpusTags header and decodes only new pages via `ffmpeg -f ogg -i pipe:0 -f s16le -`. One long recording holds the whole utterance; on 0.9 s of trailing silence it is sliced from the PCM buffer. Zero gaps, ~4–5 s faster per turn.
+
+### 6. Voice activity detection: rms + high-frequency ratio
+
+Room floor ~30–180 RMS; speech 500–7000+. Desk bumps reach 360–860 RMS and low-frequency rumble hit 3400+ (whisper: "(thunder rumbling)"). Per 0.25 s window:
 
 ```
 hf_ratio = RMS(x[n] - x[n-1]) / rms      # ~0.02–0.07 for rumble/thumps, 0.4–0.8 for speech
 ```
 
-A window counts as speech only if `rms >= 350 and hf_ratio >= 0.22`. Onset needs 3 consecutive qualifying windows (2 if one is ≥ 2.5× threshold); because the stream keeps recording, the extra confirmation window costs no audio (utterance start is set back to the first qualifying window − 0.2 s). Chime tones (392/494 Hz → hf 0.15–0.19) sit below the threshold by design.
+A window counts as speech only if `rms >= 350 and hf_ratio >= 0.22`. Onset needs 3 consecutive qualifying windows (2 if one is ≥ 2.5× threshold); because the stream keeps recording, the confirmation window costs no audio. Chime tones (392/494 Hz → hf 0.15–0.19) sit below the threshold by design.
 
-### 3. Wake word with whisper tiny.en
+### 7. Wake word with whisper tiny.en
 
 `base.en` takes 6–8 s — too slow for a wake gate — so every utterance is first checked with `tiny.en` greedy (1.4–3.2 s). `find_wake()` looks at the first word (or the second after a filler `hey/ok/yo/um/...`), exact or edit-distance similarity ≥ 0.7 ("ecko"/"ecco" match "echo"; "each" is distance 3/4 and does not). *"Echo"* alone → chime + 10 s listening window; *"Echo, …"* → command in the same utterance (base.en re-transcribes the same WAV; wake prefix stripped); anything else is ignored.
 
-### 4. Prompt caching & latency
+### 8. Termux:API crash hardening
 
-- System prompt + tool schemas (~500 tokens) are byte-identical every turn: date/time/network go into the user message. With `--cache-reuse 256`, round 1 drops from ~52 s (cold) to ~12 s (warm).
-- History keeps only the previous exchange (`history[-2:]`); `max_tokens` 240.
-- Whisper `-nf` skips temperature fallback (−1.2 s, same accuracy on clean speech).
-- TTS is pipelined per sentence (synthesise next while the current one plays).
-- Camera default is the **front** camera (the companion faces the user); `camera="rear"` only on explicit request.
+`com.termux.api`'s `MicRecorderService.onDestroy()` calls `MediaRecorder.stop()` without catching exceptions. Stopping a recording younger than ~0.5 s throws `RuntimeException: stop failed` and crashes the plugin process; afterwards mic commands hang until their timeout (one cascade also left the interactive Termux shell without its `/sdcard` mount view until Termux was force-stopped and restarted). Protections:
 
-### 5. Termux:API crash hardening
-
-`com.termux.api`'s `MicRecorderService.onDestroy()` calls `MediaRecorder.stop()` without catching exceptions. Stopping a recording younger than ~0.5 s throws `RuntimeException: stop failed` and **crashes the whole plugin process**; afterwards mic commands hang until their timeout (and in one cascade the interactive Termux shell also lost its `/sdcard` mount view until Termux was restarted). Protections now in place:
-
-- `audio.stop_recording(min_age=0.9)` refuses to send `-q` until the active recording is ≥ 0.9 s old (`_LAST_REC_START`), with a short 6 s timeout;
-- the ear's cleanup never stops the mic while a turn is busy (the original race stopped a tap-turn's recording 0.3 s after it started);
+- `audio.stop_recording(min_age=0.9)` refuses to send `-q` until the active recording is ≥ 0.9 s old (`_LAST_REC_START`), short 6 s timeout;
+- the ear's cleanup never stops the mic while a turn is busy;
 - `/api/status`, `/api/battery`, `/api/net` run termux-api helpers in worker threads so a slow plugin can never stall the HTTP/WS event loop;
-- recovery commands if the plugin ever wedges: `adb shell am force-stop com.termux.api`, and if the Termux shell lost `/sdcard`: `adb shell am force-stop com.termux` + reopen + `start.sh`.
+- recovery: `adb shell am force-stop com.termux.api`; if the Termux shell loses `/sdcard`: `adb shell am force-stop com.termux` + reopen + `start.sh`.
 
-### 6. Search sources (keyless, tested)
+### 9. Search sources (keyless, tested)
 
 | Source | Works? | Notes |
 |---|---|---|
@@ -119,9 +144,9 @@ A window counts as speech only if `rms >= 350 and hf_ratio >= 0.22`. Onset needs
 | Bing Images HTML | ✅ | `murl` extraction for an optional card image. |
 | SearXNG instances, Mojeek, Ecosia, Qwant, Brave, Startpage, Yahoo, Bing web | ❌ | challenges / 403 / 429 / JS-only / junk results |
 
-### 7. Misc
+### 10. Misc
 
-- llama.cpp on Termux has no GPU backend (`-ngl` ignored); `-rea off` suppresses Qwen thinking blocks; `llama-cli` in non-TTY prints nothing — always use `llama-server`'s HTTP API.
-- `-rea off` + `--no-webui` + `LLAMA_ARG_REPACK=0` are required for clean, stable operation on this device.
+- llama.cpp on Termux has no GPU backend (`-ngl` ignored); `--reasoning off` suppresses Qwen thinking blocks; `llama-cli` in non-TTY prints nothing — always use `llama-server`'s HTTP API.
 - Jelly (LineageOS browser) does not request `RECORD_AUDIO`, so browser-side mic capture isn't possible; the Termux ear does the listening and the browser is purely the eyes.
 - Screen rotation locked to portrait; `policy_control immersive.full=*` is set, but the real fullscreen comes from the page's own `requestFullscreen()` on first tap.
+- Piper TTS splits replies into sentences, and long single sentences at commas/semicolons, synthesising the next chunk while the previous one plays (`tts.first_audio_s`).

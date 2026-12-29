@@ -33,6 +33,7 @@ adb shell pm grant com.termux.api android.permission.READ_EXTERNAL_STORAGE
 adb shell pm grant com.termux.api android.permission.WRITE_EXTERNAL_STORAGE
 adb shell pm grant com.termux.api android.permission.ACCESS_FINE_LOCATION
 adb shell pm grant com.termux.api android.permission.ACCESS_COARSE_LOCATION
+adb shell pm grant com.termux.api android.permission.ACCESS_BACKGROUND_LOCATION   # needed by termux-location
 adb shell pm grant com.termux android.permission.READ_EXTERNAL_STORAGE
 adb shell pm grant com.termux android.permission.WRITE_EXTERNAL_STORAGE
 adb shell appops set com.termux MANAGE_EXTERNAL_STORAGE allow
@@ -95,32 +96,33 @@ termux-media-player play /sdcard/Download/hello.wav
 
 > LineageOS has no Android TTS engine by default; the `termux-tts-speak` fallback in `audio.py` only works if you install one (e.g. eSpeak NG).
 
-## 5. The brain — llama.cpp + Qwen3.5-2B (with vision)
+## 5. The brain — llama.cpp + Qwen3.5-0.8B (with vision)
 
 ```bash
 llama-server --help | head -5        # provided by the llama-cpp package (1.2.x tested)
 
 mkdir -p ~/ai/models/qwen && cd ~/ai/models/qwen
-# From Hugging Face: unsloth/Qwen3.5-2B-GGUF
-#   Qwen3.5-2B-Q4_K_M.gguf   (~1.28 GB)  — language model, 4-bit
-#   mmproj-F16.gguf          (~0.67 GB)  — vision projector (multimodal)
+# From Hugging Face: unsloth/Qwen3.5-0.8B-GGUF
+#   Qwen3.5-0.8B-Q4_K_M.gguf  (~508 MB)  — language model, 4-bit
+#   mmproj-08B-F16.gguf       (~196 MB)  — vision projector (saved from mmproj-F16.gguf)
 ```
 
 Start it with the project's flags (this is what `scripts/start-server.sh` runs):
 
 ```bash
-LLAMA_ARG_REPACK=0 llama-server \
-  -m ~/ai/models/qwen/Qwen3.5-2B-Q4_K_M.gguf \
-  --mmproj ~/ai/models/qwen/mmproj-F16.gguf \
+llama-server \
+  -m ~/ai/models/qwen/Qwen3.5-0.8B-Q4_K_M.gguf \
+  --mmproj ~/ai/models/qwen/mmproj-08B-F16.gguf \
   -c 2048 -np 1 -t 4 -tb 6 \
+  -fa on \
+  --reasoning off \
   --cache-reuse 256 \
   --image-max-tokens 1024 \
-  -rea off \
   --host 127.0.0.1 --port 8081 \
   --no-webui
 ```
 
-Why these flags: `-c 2048` (a 448 px image is ~300 tokens), `-t 4 -tb 6` measured fastest on the Exynos 9810, `--cache-reuse 256` reuses the system+tools prompt prefix, `-rea off` disables Qwen "thinking" so replies stay short, and `--no-webui` keeps the API only. `LLAMA_ARG_REPACK=0` was needed for stability on this device.
+Why these flags: `-c 2048` (a 512 px image is ~330 tokens), `-t 4 -tb 6` measured fastest on the Exynos 9810, `-fa on` enables flash attention, `--reasoning off` keeps Qwen replies short (no thinking blocks), `--cache-reuse 256` reuses identical prompt prefixes (a repeated chat prompt drops from 114 tokens to 4), and `--no-webui` keeps the API only. The older Qwen3.5-2B Q4_K_M + `mmproj-F16.gguf` (~1.28 GB + 0.67 GB) also works — swap the file names in `start-server.sh` for better answers at roughly half the speed.
 
 ## 6. Deploy this repository
 
@@ -158,10 +160,18 @@ Expected layout:
 bash ~/ai/companion/start.sh       # llama-server :8081 (if not running) + companion :8080
 curl -s http://127.0.0.1:8080/api/status
 python ~/ai/companion/tools/search.py --check
+python ~/ai/companion/tools/weather.py               # location -> Open-Meteo
+python ~/ai/companion/tools/places.py "nearby pharmacy"   # location -> Overpass
 python ~/ai/companion/tests/gate_d.py http://127.0.0.1:8080
 python ~/ai/companion/tools/audio.py selftest 3      # record → whisper → piper → play
-python ~/ai/companion/tools/camera.py 640 1          # front camera, resized JPEG, <300 KB
+python ~/ai/companion/tools/camera.py 512 1          # front camera, resized JPEG, <300 KB
 ```
+
+> **Location note:** LineageOS without Google services has no `network` location provider, and
+> `termux-location -p passive/gps` often times out indoors. `tools/location.py` therefore uses IP
+> geolocation (ipwho.is → ip-api.com) first, then `termux-location` as fallback, cached for 10 minutes.
+> If you want GPS to work as a fallback, grant `ACCESS_BACKGROUND_LOCATION` to `com.termux.api` (above)
+> and test outdoors.
 
 Open `http://127.0.0.1:8080` in a browser on the phone → the eyes appear → say **"Echo, what is two plus two?"**.
 
@@ -207,3 +217,5 @@ termux-open-url http://127.0.0.1:8080
 | No speaker sound | `cmd media_session volume --stream 3 --get` and raise with `--set 15`; check `termux-media-player info`. |
 | Jelly URL bar stays visible | Tap the page once (Fullscreen API); or use any single-URL kiosk WebView app pointing at `http://127.0.0.1:8080`. |
 | Search returns nothing | Check `search.py --check`; DuckDuckGo HTML requires POST (GET returns a 202 challenge), which `search.py` handles. |
+| Overpass returns 406 | The main endpoint requires a `User-Agent` header — `places.py` sends one and falls back to `overpass.kumi.systems`. |
+| Weather/places say "no location available" | You are offline (IP geolocation needs internet) or all IP providers are rate-limited; wait a minute or check `python tools/location.py`. |

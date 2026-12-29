@@ -3,7 +3,7 @@
 
 - Snap one photo with `termux-camera-photo -c <id>` (1 = front camera, default;
   0 = rear camera on the S9+)
-- Resize with ffmpeg so the long side is <= max_dim (default 640 px)
+- Resize with ffmpeg so the long side is <= max_dim (default 512 px for vision)
 - Save to ~/ai/companion/captures/ and return path + base64 data URI
 
 CLI:
@@ -53,7 +53,7 @@ def _encode(raw: Path, out: Path, max_dim: int, quality: int) -> bool:
 
 
 def capture(
-    max_dim: int = 640,
+    max_dim: int = 512,
     camera_id: int = 1,  # 1 = front (faces the user), 0 = rear
     quality: int = 5,
     want_base64: bool = True,
@@ -115,7 +115,7 @@ def capture(
 
 
 def _cli(argv) -> int:
-    max_dim = int(argv[1]) if len(argv) > 1 else 640
+    max_dim = int(argv[1]) if len(argv) > 1 else 512
     camera_id = int(argv[2]) if len(argv) > 2 else 1
     try:
         res = capture(max_dim=max_dim, camera_id=camera_id, want_base64=False)

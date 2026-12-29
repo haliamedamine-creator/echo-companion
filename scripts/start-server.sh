@@ -1,5 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Start the llama.cpp server (Qwen3.5-2B Q4_K_M + mmproj vision) on 127.0.0.1:8081
+# Start the llama.cpp server (Qwen3.5-0.8B Q4_K_M + mmproj vision) on 127.0.0.1:8081
+# Fast & light: -c 2048 -t 4 -fa on --reasoning off (+ prompt cache reuse).
 # Safe to re-run: stops an existing instance first.
 set -u
 
@@ -19,14 +20,14 @@ pkill -f 'llama-server' 2>/dev/null
 sleep 1
 rm -f "$PIDFILE"
 
-export LLAMA_ARG_REPACK=0
 nohup llama-server \
-  -m "$AI/models/qwen/Qwen3.5-2B-Q4_K_M.gguf" \
-  --mmproj "$AI/models/qwen/mmproj-F16.gguf" \
+  -m "$AI/models/qwen/Qwen3.5-0.8B-Q4_K_M.gguf" \
+  --mmproj "$AI/models/qwen/mmproj-08B-F16.gguf" \
   -c 2048 -np 1 -t 4 -tb 6 \
+  -fa on \
+  --reasoning off \
   --cache-reuse 256 \
   --image-max-tokens 1024 \
-  -rea off \
   --host 127.0.0.1 --port 8081 \
   --no-webui \
   > "$LOG" 2>&1 &

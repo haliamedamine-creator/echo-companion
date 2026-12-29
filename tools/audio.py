@@ -710,6 +710,22 @@ def _split_sentences(text: str, max_len: int = 260) -> list[str]:
             p = p[cut:].strip()
         if p:
             out.append(p)
+    if len(out) == 1 and len(out[0]) > 80:
+        # one long sentence: split at commas/semicolons so piper can start playing
+        # the first clause while the rest is still being synthesised
+        clauses = [c.strip() for c in re.split(r"(?<=[,;:])\s+", out[0]) if c.strip()]
+        chunks: list[str] = []
+        cur = ""
+        for c in clauses:
+            if cur and len(cur) + 1 + len(c) > 110:
+                chunks.append(cur)
+                cur = c
+            else:
+                cur = (cur + " " + c).strip()
+        if cur:
+            chunks.append(cur)
+        if len(chunks) > 1:
+            return chunks
     return out or [text]
 
 

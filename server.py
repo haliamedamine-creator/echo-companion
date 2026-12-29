@@ -22,9 +22,14 @@ REST:
   POST /api/state             {"state": "idle|listening|thinking|speaking"} -> broadcast state
   POST /api/say               {"text": "..."} -> speak text (TTS) only
   POST /api/search            {"query": "...", "want_image": false} -> raw search result
+  GET  /api/weather           termux-location/IP -> Open-Meteo (raw result)
+  GET  /api/places?q=...      location -> OpenStreetMap Overpass API (raw result)
+  GET/POST /api/ear, /api/wake   hands-free ear and wake-word state
 
 State machine: idle -> listening -> thinking -> speaking -> idle
-Tool-calling loop against llama-server: camera_capture, web_search, show_card
+Zero-lag router (route_intent): weather / places / vision / search / chat -> direct tool
+handlers; the LLM is only used for the final short chat answer, the 2-sentence search
+summary and the on-demand vision answer (Qwen3.5-0.8B + mmproj via llama-server :8081).
 """
 from __future__ import annotations
 
@@ -39,6 +44,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -46,7 +52,7 @@ COMP_DIR = Path(__file__).resolve().parent
 if str(COMP_DIR) not in sys.path:
     sys.path.insert(0, str(COMP_DIR))
 
-from tools import audio, camera, search  # noqa: E402
+from tools import audio, camera, places, search, weather  # noqa: E402
 
 # ----------------------------------------------------------------------------
 # Config
@@ -55,7 +61,7 @@ HOST = os.environ.get("COMPANION_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COMPANION_PORT", "8080"))
 LLAMA_URL = os.environ.get("COMPANION_LLAMA_URL", "http://127.0.0.1:8081").rstrip("/")
 LISTEN_SECONDS = float(os.environ.get("COMPANION_LISTEN_SECONDS", "5"))
-VISION_MAX_DIM = int(os.environ.get("COMPANION_VISION_MAX_DIM", "448"))
+VISION_MAX_DIM = int(os.environ.get("COMPANION_VISION_MAX_DIM", "512"))
 # Camera ids on this S9+ (Termux): 1 = front (faces the user), 0 = rear.
 # The companion is desk-facing, so the front camera is the default; the rear
 # camera is only used when the user explicitly asks for it.
@@ -93,59 +99,71 @@ for _d in (STATIC_DIR, CAPTURES_DIR, LOGS_DIR):
 VALID_STATES = ("idle", "listening", "thinking", "speaking")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "camera_capture",
-            "description": "Take a photo and describe what the camera sees. Call this whenever the user asks what you see, asks you to look, or mentions their appearance or surroundings - you CAN see through this tool, never say you have no camera. It uses the front camera facing the user by default; set camera to rear only when the user asks for the rear/back camera.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "question": {"type": "string", "description": "What to look for in the photo"},
-                    "camera": {
-                        "type": "string",
-                        "enum": ["front", "rear"],
-                        "description": "front = default camera facing the user; rear = only when the user explicitly asks for the rear/back camera",
-                    },
-                },
-                "required": ["question"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "web_search",
-            "description": "Search the web for current information: news, weather, prices, sports, recent events, or facts you are unsure about.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Short search query"},
-                    "want_image": {"type": "boolean", "description": "Also find an image"},
-                },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "show_card",
-            "description": "Show a card on screen (eyes shrink to a corner) for search results, pictures, or longer answers.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "title": {"type": "string", "description": "Short title"},
-                    "text": {"type": "string", "description": "Body text"},
-                    "image_url": {"type": "string", "description": "Optional image URL"},
-                    "duration_s": {"type": "number", "description": "Seconds visible (default 14)"},
-                },
-                "required": ["title", "text"],
-            },
-        },
-    },
-]
+# ----------------------------------------------------------------------------
+# Zero-lag intent router: deterministic keyword matching instead of an LLM
+# tool-calling loop. weather / places / vision / search are handled directly by
+# their tools; everything else is a single short chat completion.
+# ----------------------------------------------------------------------------
+_PLACE_NOUNS = (
+    r"(restaurants?|cafes?|coffee(?: shops?)?|pharmac(?:y|ies)|atms?|banks?|supermarkets?|"
+    r"grocer(?:y|ies)|shops?|stores?|gas stations?|fuel(?: stations?)?|petrol(?: stations?)?|"
+    r"hospitals?|clinics?|hotels?|parking|gyms?|post offices?|places?|things to do)"
+)
+_RX_WEATHER = re.compile(
+    r"\b(weather|forecast|temperature|how (hot|cold|warm|cool) is it|is it (raining|snowing|sunny|windy|cold|hot|warm)|"
+    r"will it rain|rain (today|tomorrow|this week)|umbrella|humidity|wind speed)\b", re.I)
+_RX_PLACES = re.compile(
+    rf"\b(nearby|near me|nearest|closest|around here|in (the|this) area)\b"
+    rf"|\b{_PLACE_NOUNS}\b.{{0,30}}\b(near|nearby|around|close|here)\b"
+    rf"|\b(find|suggest|recommend|any|some|good|a)\b.{{0,20}}\b{_PLACE_NOUNS}\b"
+    r"|\bwhere (can|do) i (find|buy|get)\b|\bwhere(?:'s| is| are) the (nearest|closest)\b", re.I)
+_RX_VISION = re.compile(
+    r"\b(look at|take a (photo|picture|selfie|look)|use (the |your )?(front |rear |back )?camera|"
+    r"(what|who) (do|can) you see|can you see|do you see|what am i holding|how many fingers|"
+    r"show me what you see|what('s| is) in front of (you|me)|describe (me|the room|what you see|this)|"
+    r"read (this|that|it)|what is this|look around|see me|take a look)\b", re.I)
+_RX_CHAT_FIRST = re.compile(
+    r"\b(your name|who are you|how are you|what can you do|what are you|tell me a joke|thank you|thanks|"
+    r"hello|hi|hey|good (morning|evening|night|afternoon)|how'?s it going|what time is it|what'?s the time|"
+    r"what (is|'s) the (time|date|day)|what day is it|what'?s the date|i love you)\b", re.I)
+_RX_MATH = re.compile(
+    r"(\d+\s*(\+|-|\*|/|x|×|÷)\s*\d+|\bplus\b|\bminus\b|\btimes\b|\bmultiplied\b|\bdivided\b|\bpercent\b|"
+    r"square root|squared|half of|double)", re.I)
+_RX_SEARCH = re.compile(
+    r"\b(search|google|look up|lookup|find out|news|latest|headlines?|who (is|was|won|are|invented|wrote|plays|scored)|"
+    r"what (is|are|was|were|happened|does|do)|when (is|was|did|will|does)|where (is|was|does|did)|"
+    r"why (is|do|does|did)|how (much|many|old|far|long|tall|big|fast|does)|tell me about|price of|cost of|"
+    r"score|results?)\b", re.I)
+
+
+def route_intent(text: str) -> str:
+    """Fast deterministic intent router: weather | places | vision | search | chat."""
+    t = (text or "").strip()
+    if not t:
+        return "chat"
+    if _RX_WEATHER.search(t):
+        return "weather"
+    if _RX_PLACES.search(t):
+        return "places"
+    if _RX_VISION.search(t):
+        return "vision"
+    if _RX_CHAT_FIRST.search(t) or _RX_MATH.search(t):
+        return "chat"
+    if _RX_SEARCH.search(t):
+        return "search"
+    return "chat"
+
+
+def _pick_camera(text: str) -> tuple[int, str]:
+    """Front camera (faces the user) by default; rear only when explicitly asked."""
+    low = (text or "").lower()
+    if re.search(r"\b(rear|back)\b.{0,12}\bcamera\b|\bcamera\b.{0,12}\b(rear|back)\b", low) or "behind you" in low or "behind the phone" in low:
+        return REAR_CAMERA_ID, "rear"
+    if VISION_CAMERA_ID == FRONT_CAMERA_ID:
+        return VISION_CAMERA_ID, "front"
+    if VISION_CAMERA_ID == REAR_CAMERA_ID:
+        return VISION_CAMERA_ID, "rear"
+    return VISION_CAMERA_ID, str(VISION_CAMERA_ID)
 
 
 def log(msg: str) -> None:
@@ -243,15 +261,12 @@ def llama_chat(messages, tools=None, max_tokens: int = 300, temperature: float =
     return _post_llama("/v1/chat/completions", payload, timeout=timeout)
 
 
-def llama_vision(data_uri: str, question: str, max_tokens: int = 200, temperature: float = 0.3, timeout: float = 360.0) -> str:
+def llama_vision(data_uri: str, question: str, max_tokens: int = 140, temperature: float = 0.3, timeout: float = 360.0) -> str:
     payload = {
         "messages": [
             {
                 "role": "system",
-                "content": (
-                    "You are the eyes and voice of a friendly AI companion. "
-                    "Answer in 1 to 3 short, natural spoken sentences. Be direct and concrete, no markdown, no lists."
-                ),
+                "content": "You are Echo's eyes on a phone. Answer in 1-2 short spoken sentences, plain text, no markdown.",
             },
             {
                 "role": "user",
@@ -770,22 +785,22 @@ class Companion:
         asyncio.create_task(runner())
         return True
 
-    # ---- system prompt ----
-    def _system_prompt(self, online: bool) -> str:
-        # IMPORTANT: keep this prompt byte-identical between turns so llama-server can
-        # reuse the KV prefix (system + tools) and skip re-prefilling ~500 tokens.
-        # Date/time and network status go into the user message instead.
-        name = self.wake_names[0].capitalize() if self.wake_names else "Companion"
+    # ---- prompts (static between turns -> prompt-cache friendly) ----
+    def _name(self) -> str:
+        return self.wake_names[0].capitalize() if self.wake_names else "Companion"
+
+    def _chat_prompt(self) -> str:
+        # Short on purpose: 0.8B prefill is ~27-36 tok/s, every prompt token costs time.
         return (
-            f"You are {name}, a warm, concise AI companion on a phone, with eyes (the camera) and internet access. "
-            "Reply in 1-3 short spoken sentences: plain text, no markdown, no lists, no emojis. "
-            "Tools: call camera_capture whenever the user asks what you see, asks you to look, or mentions their appearance or surroundings; "
-            "never say you cannot see or have no camera. The front camera faces the user and is used by default; "
-            "pass camera='rear' only when the user explicitly asks for the rear or back camera. "
-            "Call web_search for news, weather, prices, sports, recent events or facts you are unsure about, and base your answer on the results; never invent live data. "
-            "Call show_card to display results, images or longer answers. "
-            "Current date, time and network status are given at the start of each user message. "
-            "If the network is OFFLINE, answer from your own knowledge and say you are offline."
+            f"You are {self._name()}, a warm, concise phone companion. "
+            "Answer in 1-2 short spoken sentences, plain text, no markdown, no lists, no emojis. "
+            "User messages start with [date time | Network: ONLINE/OFFLINE]; if OFFLINE, say you are offline and answer from your own knowledge."
+        )
+
+    def _summary_prompt(self) -> str:
+        return (
+            f"You are {self._name()}. Summarize these search results in at most 2 short spoken sentences "
+            "that answer the question. Use only the results. Plain text, no markdown, no lists, no emojis."
         )
 
     # ---- pipeline ----
@@ -834,123 +849,136 @@ class Companion:
 
         online = await asyncio.to_thread(search.is_online)
         turn["online"] = online
-        log(f"turn input={text!r} source={source} online={online}")
+        intent = route_intent(text)
+        turn["intent"] = intent
+        log(f"turn input={text!r} source={source} online={online} intent={intent}")
 
         stamp = time.strftime("%A %d %B %Y, %H:%M")
         net_note = "ONLINE" if online else "OFFLINE: no internet - answer from your own knowledge and say you are offline"
         user_msg = f"[{stamp} | Network: {net_note}]\n{text}"
-        messages = (
-            [{"role": "system", "content": self._system_prompt(online)}]
-            + self.history[-2:]  # only the previous exchange: keeps prompt prefill short
-            + [{"role": "user", "content": user_msg}]
-        )
 
         final_text = ""
         card_shown = False
-        search_res = None
         tools_used: list[str] = []
 
-        for round_i in range(3):
-            resp = await asyncio.to_thread(llama_chat, messages, TOOLS, 240, 0.6)
+        async def chat_answer(max_tokens: int = 80, temperature: float = 0.5) -> str:
+            """Direct single-shot chat completion (no tool loop).
+
+            The previous exchange is only included for follow-up style messages
+            (pronouns / "and", "why", "more", ...), keeping normal chat prompts tiny.
+            """
+            followup = re.search(
+                r"\b(it|its|that|this|they|them|those|these|he|she|his|her|their|there|then|also|too|and|but|why|more|else|another|again)\b",
+                text.lower(),
+            )
+            messages = (
+                [{"role": "system", "content": self._chat_prompt()}]
+                + (self.history[-2:] if followup else [])
+                + [{"role": "user", "content": user_msg}]
+            )
+            resp = await asyncio.to_thread(llama_chat, messages, None, max_tokens, temperature)
             if resp.get("error"):
                 raise RuntimeError(f"llama-server: {resp['error']}")
             try:
-                msg = resp["choices"][0]["message"]
+                return clean_reply(resp["choices"][0]["message"].get("content") or "")
             except Exception:
-                raise RuntimeError(f"bad llama response: {str(resp)[:200]}")
-            content = (msg.get("content") or "").strip()
-            tool_calls = msg.get("tool_calls") or []
-            if not tool_calls:
-                final_text = content
-                break
+                return ""
 
-            messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
-            done_early = False
+        # ---- fast path: weather (termux-location/IP -> Open-Meteo) ----
+        if intent == "weather":
+            tools_used.append("weather")
+            res = await asyncio.to_thread(weather.get_weather)
+            turn["weather"] = {k: res.get(k) for k in ("ok", "offline", "place", "temp_c", "desc", "code", "location_source", "error")}
+            if res.get("ok"):
+                final_text = res["spoken"]
+                await self.show_card(res["card_title"], res["card_text"], None, 22)
+                card_shown = True
+            elif res.get("offline"):
+                final_text = "I'm offline right now, so I can't check the weather. Try me again once the connection is back."
+            else:
+                log(f"weather error: {res.get('error')}")
+                final_text = "Sorry, I couldn't get the weather right now."
 
-            for tc in tool_calls:
-                fn = tc.get("function") or {}
-                name = fn.get("name") or ""
-                raw_args = fn.get("arguments") or "{}"
+        # ---- fast path: nearby places (Overpass API + OpenStreetMap) ----
+        elif intent == "places":
+            tools_used.append("places")
+            res = await asyncio.to_thread(places.nearby, text)
+            turn["places"] = {"ok": res.get("ok"), "offline": res.get("offline"), "label": res.get("label"), "n": len(res.get("items") or []), "error": res.get("error")}
+            if res.get("ok"):
+                final_text = res["spoken"]
+                await self.show_card(res["card_title"], res["card_text"], None, 24)
+                card_shown = True
+            elif res.get("offline"):
+                final_text = "I'm offline right now, so I can't look up places near you."
+            else:
+                log(f"places error: {res.get('error')}")
+                final_text = "Sorry, I couldn't look up nearby places right now."
+
+        # ---- fast path: on-demand vision (front camera default, 512 px) ----
+        elif intent == "vision":
+            tools_used.append("camera_capture")
+            cam_id, cam_label = _pick_camera(text)
+            log(f"camera_capture: camera={cam_label} (id={cam_id})")
+            cap = await asyncio.to_thread(camera.capture, VISION_MAX_DIM, cam_id, 5, True)
+            if not cap.get("ok"):
+                log(f"camera error: {cap.get('error')}")
+                final_text = "Sorry, I couldn't take a photo just now."
+            else:
                 try:
-                    args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                except Exception:
-                    args = {}
-                if not isinstance(args, dict):
-                    args = {}
-                tc_id = tc.get("id") or f"call_{round_i}_{name}"
-                tools_used.append(name)
-                log(f"tool call: {name} {json.dumps(args, ensure_ascii=False)[:200]}")
-
-                if name == "camera_capture":
-                    q = str(args.get("question") or "What is in front of the camera?")
-                    if "user asked" not in q.lower():
-                        q = f"{q} (The user asked: {text})"
-                    cam_arg = str(args.get("camera") or "").strip().lower()
-                    if cam_arg in ("rear", "back", "behind", "0"):
-                        cam_id, cam_label = REAR_CAMERA_ID, "rear"
-                    elif cam_arg in ("front", "selfie", "me", "1"):
-                        cam_id, cam_label = FRONT_CAMERA_ID, "front"
-                    else:
-                        cam_id = VISION_CAMERA_ID
-                        cam_label = "front" if cam_id == FRONT_CAMERA_ID else ("rear" if cam_id == REAR_CAMERA_ID else str(cam_id))
-                    log(f"camera_capture: camera={cam_arg or 'default'} -> {cam_label} (id={cam_id})")
-                    cap = await asyncio.to_thread(camera.capture, VISION_MAX_DIM, cam_id, 5, True)
-                    if not cap.get("ok"):
-                        messages.append({"role": "tool", "tool_call_id": tc_id, "name": name, "content": f"Camera error: {cap.get('error')}"})
-                        continue
-                    try:
-                        vans = await asyncio.to_thread(llama_vision, cap["data_uri"], q, 200, 0.3)
-                    except Exception as e:
-                        messages.append({"role": "tool", "tool_call_id": tc_id, "name": name, "content": f"Vision error: {e}"})
-                        continue
-                    final_text = vans
+                    vans = await asyncio.to_thread(llama_vision, cap["data_uri"], text, 140, 0.3)
+                    final_text = clean_reply(vans)
+                    await self.show_card("What I see", vans, cap.get("url"), 18)
                     card_shown = True
                     turn["vision"] = {"image_url": cap.get("url"), "answer": vans, "camera": cam_label, "camera_id": cam_id}
-                    await self.show_card("What I see", vans, cap.get("url"), 18)
-                    done_early = True
-                    break
+                except Exception as e:
+                    log(f"vision error: {e}")
+                    final_text = "Sorry, I couldn't make sense of the photo just now."
 
-                if name == "web_search":
-                    query = str(args.get("query") or text).strip()
-                    want_image = bool(args.get("want_image", True))
-                    res = await asyncio.to_thread(search.web_search, query, 4, want_image)
-                    search_res = res
-                    turn["search"] = {"query": query, "source": res.get("source"), "n": len(res.get("results") or []), "image_url": res.get("image_url")}
-                    messages.append({"role": "tool", "tool_call_id": tc_id, "name": name, "content": search.format_for_llm(res)})
-                    continue
-
-                if name == "show_card":
-                    title = str(args.get("title") or "Info")
-                    ctext = str(args.get("text") or "")
-                    img = args.get("image_url") or None
-                    try:
-                        dur = float(args.get("duration_s") or 14)
-                    except Exception:
-                        dur = 14.0
-                    await self.show_card(title, ctext, str(img) if img else None, dur)
+        # ---- fast path: web search (DuckDuckGo top 3) + 2-sentence summary ----
+        elif intent == "search":
+            if not online:
+                final_text = await chat_answer()
+            else:
+                tools_used.append("web_search")
+                res = await asyncio.to_thread(search.web_search, text, 3, True)
+                results = res.get("results") or []
+                turn["search"] = {"query": text, "source": res.get("source"), "n": len(results), "image_url": res.get("image_url")}
+                if not res.get("online") or not results:
+                    final_text = await chat_answer()
+                else:
+                    lines = []
+                    for i, r in enumerate(results[:3], 1):
+                        snip = (r.get("snippet") or "").strip()
+                        lines.append(f"{i}. {r.get('title', '')} — {snip[:180]}")
+                    summary_msg = f"Question: {text}\n\nSearch results:\n" + "\n".join(lines)
+                    resp = await asyncio.to_thread(
+                        llama_chat,
+                        [{"role": "system", "content": self._summary_prompt()}, {"role": "user", "content": summary_msg}],
+                        None, 64, 0.3,
+                    )
+                    summary = ""
+                    if not resp.get("error"):
+                        try:
+                            summary = clean_reply(resp["choices"][0]["message"].get("content") or "")
+                        except Exception:
+                            summary = ""
+                    if not summary:
+                        summary = (results[0].get("snippet") or results[0].get("title") or "").strip()
+                    final_text = summary
+                    bullets = "\n".join(f"• {r.get('title', '')} — {(r.get('snippet') or '')[:130]}" for r in results[:3])
+                    await self.show_card(f"Search · {text[:60]}", summary + "\n\n" + bullets, res.get("image_url"), 22)
                     card_shown = True
-                    messages.append({"role": "tool", "tool_call_id": tc_id, "name": name, "content": "Card displayed on screen."})
-                    continue
 
-                messages.append({"role": "tool", "tool_call_id": tc_id, "name": name, "content": f"Unknown tool: {name}"})
-
-            if done_early:
-                break
+        # ---- default: direct chat (also the offline fallback) ----
+        else:
+            final_text = await chat_answer()
 
         final_text = clean_reply(final_text)
         if not final_text:
             final_text = "Sorry, I could not come up with an answer."
 
-        # If the model searched the web but didn't call show_card, show the results card automatically.
-        if search_res and not card_shown and search_res.get("online") and search_res.get("results"):
-            bullets = "\n".join(
-                f"• {r.get('title', '')} — {(r.get('snippet') or '')[:150]}" for r in search_res["results"][:3]
-            )
-            await self.show_card(f"Web: {search_res.get('query', '')}", final_text + "\n\n" + bullets, search_res.get("image_url"), 18)
-            card_shown = True
-
         turn.update(reply=final_text, tools=tools_used, card=card_shown, status="done")
-        log(f"reply: {final_text!r} (tools={tools_used}, card={card_shown})")
+        log(f"reply: {final_text!r} (intent={intent}, tools={tools_used}, card={card_shown})")
         await self.broadcast({"type": "transcript", "role": "assistant", "text": final_text, "final": True})
 
         self.history.append({"role": "user", "content": text})
@@ -964,8 +992,8 @@ class Companion:
             turn["tts"] = tts
             if not tts.get("ok"):
                 log(f"tts failed: {tts}")
-            turn["done"] = time.time()
 
+        turn["done"] = time.time()
         await self.set_state("idle")
 
 
@@ -1095,6 +1123,12 @@ async def route_http(method: str, path: str, query: str, headers: dict, body: by
             return await _json_reply({"online": online, "wifi": wifi})
         if path == "/api/last_turn":
             return await _json_reply(COMP.last_turn or {})
+        if path == "/api/weather":
+            return await _json_reply(await asyncio.to_thread(weather.get_weather))
+        if path == "/api/places":
+            qs = urllib.parse.parse_qs(query)
+            q = (qs.get("q") or [""])[0]
+            return await _json_reply(await asyncio.to_thread(places.nearby, q))
         return 404, "application/json; charset=utf-8", b'{"error":"not found"}'
 
     if method == "POST":

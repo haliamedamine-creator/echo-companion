@@ -210,9 +210,14 @@ It creates the Termux:Widget shortcuts `~/.shortcuts/tasks/Echo` (runs `launch.s
    adb shell appops set com.termux.api SYSTEM_ALERT_WINDOW allow
    adb shell appops set com.termux.widget SYSTEM_ALERT_WINDOW allow
    ```
-5. On the home screen: touch & hold → **Widgets** → **Termux:Widget** → drag the shortcut widget → choose **Echo**.
+5. Install the **Echo Kiosk** fullscreen shell (recommended — without it Jelly's URL bar shows until you tap the page once):
+   ```bash
+   adb install -r kiosk/EchoKiosk.apk
+   ```
+   Rebuild it any time with `powershell -File kiosk/build.ps1` (needs JDK 17+, Android SDK build-tools + a platform `android.jar`). `launch.sh` opens `com.echo.kiosk/.MainActivity` and falls back to Jelly/`termux-open-url` if the kiosk app is missing.
+6. On the home screen: touch & hold → **Widgets** → **Termux:Widget** → drag the shortcut widget → choose **Echo**.
 
-Tap **Echo** → the stack starts if needed and Jelly opens the eyes UI → tap the eyes once for full-screen. Keep the phone on USB/mains power with `stay_on_while_plugged_in 7`.
+Tap **Echo** → the stack starts if needed and the eyes open **full-screen** in Echo Kiosk (no URL bar, no status bar, no extra tap). Keep the phone on USB/mains power with `stay_on_while_plugged_in 7`.
 
 ## 10. Troubleshooting
 

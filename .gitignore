@@ -24,6 +24,10 @@ models/
 *.m4a
 *.f32
 
+# Kiosk app build intermediates (the built kiosk/EchoKiosk.apk is kept in the repo)
+kiosk/build/
+kiosk/debug.keystore
+
 # OS / editor
 .DS_Store
 Thumbs.db

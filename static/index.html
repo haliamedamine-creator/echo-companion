@@ -7,7 +7,7 @@
 <meta name="color-scheme" content="dark">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Companion</title>
+<title>Echo</title>
 <style>
   :root { --accent: #8fd3ff; }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -86,7 +86,6 @@
     width: 8px; height: 8px; border-radius: 50%; flex: none;
     background: var(--accent);
     box-shadow: 0 0 12px var(--accent);
-    transition: background .3s, box-shadow .3s;
   }
   #cardTitle {
     margin: 0;
@@ -123,7 +122,7 @@
 </head>
 <body>
 <div id="stage">
-  <canvas id="eyes" aria-label="Companion eyes"></canvas>
+  <canvas id="eyes" aria-label="Echo eyes"></canvas>
 
   <div id="status">
     <span class="dot" id="netDot"></span><span id="netLabel">--</span>
@@ -165,31 +164,39 @@
 
   // ------------------------------------------------------------------ state
   var STATES = ['idle', 'listening', 'thinking', 'speaking'];
-  var PALETTE = {
-    idle:      [143, 211, 255],   // cool sky cyan
-    listening: [ 95, 242, 224],   // aqua mint
-    thinking:  [179, 155, 255],   // violet
-    speaking:  [255, 210, 122]    // warm amber
-  };
+  // ONE colour for every state: the animation changes, never the hue.
+  var EYE_COLOR = [143, 211, 255];   // #8fd3ff cyan
   var state = 'idle';
-  var prevState = 'idle';
   var stateT = 1;
-  var accent = PALETTE.idle.slice();
-  var t = 0;
+  var t = 0;            // animation clock (s)
+  var nowS = 0;         // wall clock (s, monotonic)
   var lastT = 0;
+  var pop = 0;          // state-change scale impulse (1 -> 0)
+
+  // smoothed gaze (-1..1)
+  var gx = 0, gy = 0;
 
   // card / corner-eyes tween
   var cardVisible = false;
-  var cardTarget = 0;      // 0 fullscreen eyes, 1 corner eyes + card
+  var cardTarget = 0;
   var cardMix = 0;
   var cardTimer = null;
   var cardDuration = 14;
 
-  // blinking
+  // blinking + boot
   var blink = 0;
   var blinkPhase = null;
-  var nextBlinkAt = 1.6;
+  var nextBlinkAt = 1.8;
   var openT = 0.94;
+  var bootT = 0;        // 0..1 eyes opening on page load
+
+  // idle quirks (little personality moments)
+  var QUIRKS = ['glanceL', 'glanceR', 'lookUp', 'lookDown', 'wink', 'squint', 'wide'];
+  var quirk = null;
+  var nextQuirkAt = 2.6;
+
+  // the eyes follow a finger / pointer for a moment
+  var pointer = { x: 0, y: 0, until: 0 };
 
   // listening rings
   var rings = [];
@@ -204,6 +211,7 @@
   // ------------------------------------------------------------------ helpers
   function lerp(a, b, x) { return a + (b - a) * x; }
   function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+  function clamp(x, a, b) { return x < a ? a : x > b ? b : x; }
   function ease(x) { x = clamp01(x); return x * x * (3 - 2 * x); }
   function rgba(c, a) { return 'rgba(' + (c[0] | 0) + ',' + (c[1] | 0) + ',' + (c[2] | 0) + ',' + a + ')'; }
 
@@ -238,34 +246,114 @@
   function setState(s) {
     if (STATES.indexOf(s) === -1) s = 'idle';
     if (s === state) return;
-    prevState = state;
     state = s;
     stateT = 0;
+    pop = 1;
     if (state === 'listening') { rings = []; lastRingAt = -1; }
-    if (state === 'listening') { nextBlinkAt = Math.max(nextBlinkAt, 2.5); }
+    if (state === 'idle') { nextQuirkAt = t + 1.6; }
+    if (state !== 'idle') quirk = null;
   }
 
-  // ------------------------------------------------------------------ gaze & drawing
-  function gaze() {
+  // ------------------------------------------------------------------ pointer / finger tracking
+  function trackPointer(cx, cy) {
+    if (cx === undefined || cx === null) return;
+    pointer.x = clamp((cx / W) * 2 - 1, -1, 1) * 0.85;
+    pointer.y = clamp((cy / H) * 2 - 1, -1, 1) * 0.85;
+    pointer.until = nowS + 1.8;
+  }
+  function onPointerMove(e) {
+    var p = (e.touches && e.touches[0]) || e;
+    trackPointer(p.clientX, p.clientY);
+  }
+  window.addEventListener('pointermove', onPointerMove, { passive: true });
+  window.addEventListener('touchmove', onPointerMove, { passive: true });
+  window.addEventListener('pointerdown', onPointerMove, { passive: true });
+
+  // ------------------------------------------------------------------ gaze
+  function targetGaze() {
+    if (nowS < pointer.until) return { x: pointer.x, y: pointer.y };
     if (state === 'idle') {
-      return {
-        x: Math.sin(t * 0.33) * 0.42 + Math.sin(t * 0.13 + 1.2) * 0.18,
-        y: Math.sin(t * 0.27 + 0.6) * 0.20 - 0.05
+      var v = {
+        x: Math.sin(t * 0.33) * 0.40 + Math.sin(t * 0.13 + 1.2) * 0.16,
+        y: Math.sin(t * 0.27 + 0.6) * 0.18 - 0.04
       };
+      if (quirk) {
+        var e = Math.sin(clamp01((t - quirk.start) / quirk.dur) * Math.PI);
+        if (quirk.type === 'glanceL') v.x = lerp(v.x, -0.78, e);
+        else if (quirk.type === 'glanceR') v.x = lerp(v.x, 0.78, e);
+        else if (quirk.type === 'lookUp') { v.x = lerp(v.x, 0.12, e); v.y = lerp(v.y, -0.62, e); }
+        else if (quirk.type === 'lookDown') { v.x = lerp(v.x, -0.12, e); v.y = lerp(v.y, 0.55, e); }
+      }
+      return v;
     }
     if (state === 'listening') {
       return { x: Math.sin(t * 1.7) * 0.06, y: Math.cos(t * 1.3) * 0.05 - 0.03 };
     }
     if (state === 'thinking') {
-      return { x: Math.sin(t * 0.9) * 0.6, y: -0.42 + Math.sin(t * 1.8) * 0.08 };
+      // pondering: slowly sweeps left -> right -> centre, eyes up
+      var ph = (t * 0.55) % 1;
+      var sweep = ph < 0.42 ? -0.6 : (ph < 0.84 ? 0.6 : 0.0);
+      return { x: sweep * 0.72 + Math.sin(t * 2.2) * 0.05, y: -0.42 + Math.sin(t * 1.8) * 0.07 };
     }
     // speaking
     return { x: Math.sin(t * 2.1) * 0.15, y: Math.sin(t * 1.4 + 0.5) * 0.07 };
   }
 
+  // ------------------------------------------------------------------ quirk + blink scheduling
+  function updateQuirks() {
+    if (quirk && t - quirk.start > quirk.dur) quirk = null;
+    if (state === 'idle' && !quirk && t > nextQuirkAt) {
+      var q = QUIRKS[(Math.random() * QUIRKS.length) | 0];
+      var short = (q === 'wink' || q === 'squint' || q === 'wide');
+      quirk = { type: q, start: t, dur: short ? 0.6 : 1.2 };
+      nextQuirkAt = t + 3.2 + Math.random() * 4.2;
+    }
+  }
+
+  function updateBlink(dt) {
+    nextBlinkAt -= dt;
+    if (!blinkPhase && nextBlinkAt <= 0) {
+      var r = Math.random();
+      var dur = 0.17;
+      if (state === 'idle' && r < 0.14) dur = 0.42;           // slow sleepy blink
+      blinkPhase = { start: t, dur: dur, double: r >= 0.14 && r < 0.30 && state !== 'listening' };
+    }
+    if (blinkPhase) {
+      var p = (t - blinkPhase.start) / blinkPhase.dur;
+      if (p >= 1) {
+        if (blinkPhase.double) {
+          blinkPhase.double = false;
+          blinkPhase.start = t;
+          blink = 0;
+        } else {
+          blinkPhase = null;
+          blink = 0;
+          nextBlinkAt = state === 'listening' ? 4 + Math.random() * 3 : 2.2 + Math.random() * 4.0;
+        }
+      } else {
+        blink = p < 0.5 ? ease(p * 2) : 1 - ease((p - 0.5) * 2);
+      }
+    } else {
+      blink = 0;
+    }
+  }
+
+  function eyeOpenBase() {
+    var target = 0.94;
+    if (state === 'listening') target = 1.14;
+    else if (state === 'thinking') target = 0.72;
+    else if (state === 'speaking') target = 0.90 + 0.11 * Math.abs(Math.sin(t * 6.1));
+    openT += (target - openT) * 0.10;
+    return openT;
+  }
+
+  // ------------------------------------------------------------------ drawing: one eye
   function drawEye(cx0, cy0, w, h, look, openness) {
-    var a = accent;
-    var bob = (state === 'speaking') ? Math.sin(t * 6.3) * h * 0.020 : 0;
+    var a = EYE_COLOR;
+    var bob = 0;
+    if (state === 'speaking') bob = Math.sin(t * 6.3) * h * 0.020;
+    else if (state === 'listening') bob = Math.sin(t * 2.2) * h * 0.008;
+    else if (state === 'idle') bob = Math.sin(t * 1.1) * h * 0.004;
     var y = cy0 + bob;
     var oh = Math.max(1.5, h * openness);
     var oy = y - oh / 2;
@@ -274,12 +362,12 @@
 
     ctx.save();
 
-    // glassy pill fill
+    // glassy pill fill (same cyan everywhere)
     roundRectPath(ctx, x, oy, w, oh, r);
     var fillGrad = ctx.createLinearGradient(0, oy, 0, oy + oh);
-    fillGrad.addColorStop(0, rgba(a, 0.17));
+    fillGrad.addColorStop(0, rgba(a, 0.18));
     fillGrad.addColorStop(0.55, rgba(a, 0.055));
-    fillGrad.addColorStop(1, rgba(a, 0.11));
+    fillGrad.addColorStop(1, rgba(a, 0.12));
     ctx.fillStyle = fillGrad;
     ctx.fill();
 
@@ -288,8 +376,10 @@
     roundRectPath(ctx, x, oy, w, oh, r);
     ctx.clip();
 
-    var irisScale = state === 'listening' ? 1.14 : state === 'thinking' ? 0.88 : 1.0;
-    var pulse = 1 + (state === 'speaking' ? 0.055 * Math.sin(t * 8.4) : 0.025 * Math.sin(t * 2.1));
+    var irisScale = 1.0;
+    if (state === 'listening') irisScale = 1.17;
+    else if (state === 'thinking') irisScale = 0.86;
+    var pulse = 1 + (state === 'speaking' ? 0.06 * Math.sin(t * 8.4) : 0.025 * Math.sin(t * 2.1));
     var irisR = w * 0.30 * irisScale * pulse;
     var ix = cx0 + look.x * w * 0.20;
     var iy = y + look.y * h * 0.19;
@@ -305,15 +395,40 @@
     ctx.arc(ix, iy, irisR, 0, Math.PI * 2);
     ctx.fill();
 
-    // highlight glint
+    // inner iris ring (stylised)
     ctx.shadowBlur = 0;
-    ctx.fillStyle = 'rgba(255,255,255,0.88)';
+    ctx.strokeStyle = rgba(a, 0.55);
+    ctx.lineWidth = Math.max(1, w * 0.012);
+    ctx.beginPath();
+    ctx.arc(ix, iy, irisR * 0.62, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // highlight glint + tiny companion glint
+    ctx.fillStyle = 'rgba(255,255,255,0.90)';
     ctx.beginPath();
     ctx.arc(ix - irisR * 0.33, iy - irisR * 0.36, irisR * 0.16, 0, Math.PI * 2);
     ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.beginPath();
+    ctx.arc(ix + irisR * 0.30, iy + irisR * 0.30, irisR * 0.075, 0, Math.PI * 2);
+    ctx.fill();
+
+    // listening: sparkle orbiting the iris
+    if (state === 'listening') {
+      var sa = t * 2.6;
+      var sx = ix + Math.cos(sa) * irisR * 0.78;
+      var sy = iy + Math.sin(sa) * irisR * 0.48;
+      ctx.fillStyle = 'rgba(255,255,255,0.95)';
+      ctx.shadowColor = 'rgba(255,255,255,0.9)';
+      ctx.shadowBlur = w * 0.10;
+      ctx.beginPath();
+      ctx.arc(sx, sy, irisR * 0.070, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
     ctx.restore();
 
-    // glowing outline
+    // glowing outline (same cyan)
     ctx.shadowColor = rgba(a, 0.78);
     ctx.shadowBlur = w * 0.15;
     ctx.lineWidth = Math.max(1.5, w * 0.028);
@@ -324,43 +439,70 @@
     ctx.restore();
   }
 
-  function drawRings(dt, w, h, gap) {
+  // ------------------------------------------------------------------ listening: sonar rings
+  function drawRings(w, h, gap) {
     if (lastRingAt < 0) lastRingAt = t;
-    if (t - lastRingAt > 0.5) {
-      rings.push(t);
-      lastRingAt = t;
-    }
+    if (t - lastRingAt > 0.48) { rings.push(t); lastRingAt = t; }
     var keep = [];
-    for (var i = 0; i < rings.length; i++) if (t - rings[i] < 1.7) keep.push(rings[i]);
+    for (var i = 0; i < rings.length; i++) if (t - rings[i] < 1.9) keep.push(rings[i]);
     rings = keep;
 
     var centers = [-(gap / 2 + w / 2), (gap / 2 + w / 2)];
     for (var ri = 0; ri < rings.length; ri++) {
-      var p = (t - rings[ri]) / 1.7;
-      var rad = w * 0.56 + p * w * 0.62;
+      var p = (t - rings[ri]) / 1.9;
+      var rad = w * 0.56 + p * w * 0.70;
       ctx.save();
-      ctx.strokeStyle = rgba(accent, (1 - p) * 0.34);
-      ctx.lineWidth = Math.max(1, w * 0.018);
+      ctx.strokeStyle = rgba(EYE_COLOR, (1 - p) * 0.36);
+      ctx.lineWidth = Math.max(1, w * 0.020);
       for (var k = 0; k < 2; k++) {
         ctx.beginPath();
-        ctx.ellipse(centers[k], 0, rad * 0.92, rad * 1.04, 0, 0, Math.PI * 2);
+        ctx.ellipse(centers[k], 0, rad * 0.90, rad * 1.04, 0, 0, Math.PI * 2);
         ctx.stroke();
       }
       ctx.restore();
     }
+    // steady focus halo pulsing around both eyes
+    var pr = 0.5 + 0.5 * Math.sin(t * 3.4);
+    ctx.save();
+    ctx.strokeStyle = rgba(EYE_COLOR, 0.14 + 0.12 * pr);
+    ctx.lineWidth = Math.max(1, w * 0.016);
+    var rx = (gap + w * 2) * 0.56 + w * 0.10 * pr;
+    var ry = h * 0.82 + w * 0.05 * pr;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
   }
 
+  // ------------------------------------------------------------------ thinking: orbiting spinner arcs (behind eyes)
+  function drawSpinner(w, h, gap) {
+    var rx = (gap + w * 2) * 0.60;
+    var ry = h * 0.98;
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (var k = 0; k < 2; k++) {
+      var a0 = t * 2.4 + k * Math.PI;
+      ctx.strokeStyle = rgba(EYE_COLOR, k === 0 ? 0.55 : 0.28);
+      ctx.lineWidth = Math.max(2, w * 0.030);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rx, ry, 0, a0, a0 + 0.85);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ------------------------------------------------------------------ thinking: bouncing dots above
   function drawDots(w, h) {
     var y0 = -h * 0.86;
-    var r = Math.max(2.4, w * 0.042);
+    var r = Math.max(2.4, w * 0.044);
     for (var i = 0; i < 3; i++) {
       var phase = (t * 2.1 - i * 0.26) % 1;
       if (phase < 0) phase += 1;
-      var bounce = Math.max(0, Math.sin(phase * Math.PI * 2)) * r * 1.7;
+      var bounce = Math.max(0, Math.sin(phase * Math.PI * 2)) * r * 1.8;
       var alpha = 0.45 + 0.4 * Math.abs(Math.sin(phase * Math.PI));
       ctx.save();
-      ctx.fillStyle = rgba(accent, alpha);
-      ctx.shadowColor = rgba(accent, 0.85);
+      ctx.fillStyle = rgba(EYE_COLOR, alpha);
+      ctx.shadowColor = rgba(EYE_COLOR, 0.85);
       ctx.shadowBlur = r * 2.6;
       ctx.beginPath();
       ctx.arc((i - 1) * r * 3.4, y0 - bounce, r, 0, Math.PI * 2);
@@ -369,21 +511,44 @@
     }
   }
 
+  // ------------------------------------------------------------------ speaking: equalizer bars + side sound arcs
   function drawEq(w, h) {
-    var n = 5;
-    var bw = Math.max(3, w * 0.055);
-    var bh = w * 0.17;
+    var n = 7;
+    var bw = Math.max(3, w * 0.050);
+    var bh = w * 0.22;
     var sp = bw * 1.95;
-    var yBottom = h * 0.78;
+    var yBottom = h * 0.86;
     for (var i = 0; i < n; i++) {
-      var amp = 0.28 + 0.72 * Math.abs(Math.sin(t * (5.4 + i * 0.73) + i * 1.37));
+      var amp = 0.22 + 0.78 * Math.abs(Math.sin(t * (5.2 + i * 0.9) + i * 1.3));
       var hh = Math.max(bw, bh * amp);
-      ctx.fillStyle = rgba(accent, 0.5);
+      ctx.fillStyle = rgba(EYE_COLOR, 0.38 + 0.30 * amp);
       roundRectPath(ctx, (i - (n - 1) / 2) * sp - bw / 2, yBottom - hh, bw, hh, bw / 2);
       ctx.fill();
     }
   }
 
+  function drawSoundArcs(w, h, gap) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (var side = 0; side < 2; side++) {
+      var dir = side === 0 ? -1 : 1;
+      for (var k = 0; k < 3; k++) {
+        var ph = ((t * 1.9 + k / 3) % 1);
+        var baseX = dir * (gap / 2 + w) * 0.92;
+        var rad = w * 0.30 + ph * w * 0.55;
+        var a = (1 - ph) * 0.42 * (0.55 + 0.45 * Math.abs(Math.sin(t * 6.1 + side)));
+        ctx.strokeStyle = rgba(EYE_COLOR, a);
+        ctx.lineWidth = Math.max(1.5, w * 0.022);
+        ctx.beginPath();
+        if (dir < 0) ctx.arc(baseX - w * 0.15, 0, rad, Math.PI * 0.72, Math.PI * 1.28);
+        else ctx.arc(baseX + w * 0.15, 0, rad, -Math.PI * 0.28, Math.PI * 0.28);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  // ------------------------------------------------------------------ main draw
   function draw(dt) {
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     ctx.clearRect(0, 0, W, H);
@@ -406,28 +571,49 @@
     var ex = lerp(fullCx, cornerCx, m);
     var ey = lerp(fullCy, cornerCy, m);
 
+    // state-change pop: a quick scale bounce, then settle
+    s *= 1 + 0.075 * pop;
+
     ctx.save();
     ctx.translate(ex, ey);
     ctx.scale(s, s);
 
-    var look = gaze();
-    var openness = Math.max(0.035, (1 - blink)) * openT / 0.94;
-    // normalize so openT=0.94 -> 1.0 multiplier
-    openness = Math.max(0.035, (1 - blink) * (openT / 0.94));
+    // gaze: smooth (saccade-like) movement towards the target
+    var tg = targetGaze();
+    var k = Math.min(1, dt * 9.0);
+    gx += (tg.x - gx) * k;
+    gy += (tg.y - gy) * k;
 
-    if (state === 'listening' && m < 0.65) drawRings(dt, eyeW, eyeH, gap);
+    // openness (boot opening, state target, blink, idle quirks)
+    var ob = eyeOpenBase();
+    var bootFactor = bootT < 1 ? 0.05 + 0.95 * ease(bootT) : 1;
+    var oL = Math.max(0.03, ob * (1 - blink) * bootFactor);
+    var oR = oL;
+    if (quirk) {
+      var qe = Math.sin(clamp01((t - quirk.start) / quirk.dur) * Math.PI);
+      if (quirk.type === 'squint') { oL *= 1 - 0.42 * qe; oR *= 1 - 0.42 * qe; }
+      else if (quirk.type === 'wide') { oL *= 1 + 0.18 * qe; oR *= 1 + 0.18 * qe; }
+      else if (quirk.type === 'wink') { oR *= 1 - 0.94 * Math.pow(qe, 0.55); }
+    }
 
-    drawEye(-(gap / 2 + eyeW / 2), 0, eyeW, eyeH, look, openness);
-    drawEye(+(gap / 2 + eyeW / 2), 0, eyeW, eyeH, look, openness);
+    if (state === 'listening' && m < 0.65) drawRings(eyeW, eyeH, gap);
+    if (state === 'thinking' && m < 0.65) drawSpinner(eyeW, eyeH, gap);
+
+    drawEye(-(gap / 2 + eyeW / 2), 0, eyeW, eyeH, { x: gx, y: gy }, oL);
+    drawEye(+(gap / 2 + eyeW / 2), 0, eyeW, eyeH, { x: gx, y: gy }, oR);
 
     if (state === 'thinking' && m < 0.65) drawDots(eyeW, eyeH);
-    if (state === 'speaking' && m < 0.65) drawEq(eyeW, eyeH);
+    if (state === 'speaking' && m < 0.65) {
+      drawSoundArcs(eyeW, eyeH, gap);
+      drawEq(eyeW, eyeH);
+    }
 
     ctx.restore();
   }
 
   // ------------------------------------------------------------------ animation loop
   function frame(now) {
+    nowS = now / 1000;
     if (!lastT) lastT = now;
     var dt = (now - lastT) / 1000;
     lastT = now;
@@ -435,47 +621,16 @@
     if (dt < 0) dt = 0;
     t += dt;
 
-    // smooth accent colour transition
     stateT = Math.min(1, stateT + dt * 3.2);
-    var pe = ease(stateT);
-    var from = PALETTE[prevState], to = PALETTE[state];
-    accent = [lerp(from[0], to[0], pe), lerp(from[1], to[1], pe), lerp(from[2], to[2], pe)];
-    document.documentElement.style.setProperty('--accent', rgba(accent, 1));
+    pop *= Math.pow(0.0025, dt);     // decays to ~0 in ~0.6 s
+    if (pop < 0.001) pop = 0;
+    if (bootT < 1) bootT = Math.min(1, bootT + dt * 1.6);
 
-    // card / corner eyes tween
     cardMix += (cardTarget - cardMix) * Math.min(1, dt * 6.5);
     if (Math.abs(cardTarget - cardMix) < 0.002) cardMix = cardTarget;
 
-    // blinking
-    nextBlinkAt -= dt;
-    if (!blinkPhase && nextBlinkAt <= 0) {
-      blinkPhase = { start: t, dur: 0.17, double: Math.random() < 0.18, second: false };
-    }
-    if (blinkPhase) {
-      var p = (t - blinkPhase.start) / blinkPhase.dur;
-      if (p >= 1) {
-        if (blinkPhase.double && !blinkPhase.second) {
-          blinkPhase.second = true;
-          blinkPhase.start = t;
-          blink = 0;
-        } else {
-          blinkPhase = null;
-          blink = 0;
-          nextBlinkAt = state === 'listening' ? 4 + Math.random() * 3 : 2.2 + Math.random() * 4.2;
-        }
-      } else {
-        blink = p < 0.5 ? ease(p * 2) : 1 - ease((p - 0.5) * 2);
-      }
-    } else {
-      blink = 0;
-    }
-
-    // target openness per state
-    var targetOpen = 0.94;
-    if (state === 'listening') targetOpen = 1.12;
-    else if (state === 'thinking') targetOpen = 0.74;
-    else if (state === 'speaking') targetOpen = 0.90 + 0.11 * Math.abs(Math.sin(t * 6.1));
-    openT += (targetOpen - openT) * Math.min(1, dt * 6.5);
+    updateQuirks();
+    updateBlink(dt);
 
     draw(dt);
     requestAnimationFrame(frame);
@@ -623,7 +778,8 @@
     } catch (e) {}
   }
 
-  function onTap() {
+  function onTap(e) {
+    if (e && e.clientX !== undefined) trackPointer(e.clientX, e.clientY);
     requestWakeLock();
     requestFullscreenOnce();
     if (cardVisible) {
@@ -636,13 +792,13 @@
 
   document.addEventListener('click', function (e) {
     e.preventDefault();
-    onTap();
+    onTap(e);
   }, false);
 
   window.addEventListener('keydown', function (e) {
     if (e.code === 'Space' || e.code === 'Enter') {
       e.preventDefault();
-      onTap();
+      onTap(null);
     }
   }, false);
 

@@ -26,7 +26,7 @@ Full-screen OLED eyes, a wake word ("Echo"), a zero-lag keyword router, local sp
 - **Rumble-proof voice detection** — every 0.25 s window is scored by RMS *and* high-frequency content (`hf_ratio = RMS(x[n]−x[n−1]) / rms`): speech 0.4–0.8, desk bumps / fan hum / low-frequency rumble 0.02–0.07 even when louder than your voice.
 - **Local STT / TTS** — whisper.cpp (`tiny.en` greedy 1.4–3.2 s gates the wake word, `base.en` transcribes the command); piper TTS with pipelined per-sentence (or per-clause) synthesis.
 - **Offline fallback** — connectivity is checked first: weather/places say they need a connection in ~10 ms, search falls back to a local LLM answer, chat answers locally — nothing crashes with Wi-Fi off.
-- **OLED eyes UI** — pure `#000000` page, Canvas-drawn eyes (`idle`, `listening`, `thinking`, `speaking` + blink), WebSocket auto-reconnect, tap-to-talk, tap-to-dismiss cards.
+- **OLED eyes UI** — pure `#000000` page, Canvas-drawn eyes in **one fixed color** (cyan `#8fd3ff`) for every state; only the animation changes: **idle** (wandering gaze, micro-saccades, random quirks — glance left/right, look up/down, wink, squint, wide — single/double/slow blinks, and the eyes follow your finger), **listening** (wide eyes, sonar rings, pulsing focus halo, orbiting sparkle in the iris), **thinking** (squint, pondering left↔right gaze sweep, orbiting spinner arcs, bouncing thought dots), **speaking** (rhythmic bounce, 7-bar equalizer, pulsing sound arcs). Eyes open on boot and give a small scale "pop" on every state change. WebSocket auto-reconnect, tap-to-talk, tap-to-dismiss cards.
 - **Zero Python dependencies** — the server is stdlib-only `asyncio` (HTTP + WebSocket on the same port) on Python 3.14 in Termux.
 
 ## How it works
@@ -85,7 +85,7 @@ Offline: `weather` / `places` → *"I'm offline right now, so I can't check the 
 | TTS | piper v2.0 (Termux CLI) + `en_US-lessac-medium` voice |
 | Weather / places | Open-Meteo + OpenStreetMap Overpass API (both free, no API key) + ipwho.is / ip-api.com location fallback |
 | Companion server | Python 3.14, standard library only (asyncio HTTP + WebSocket, no aiohttp) |
-| UI | Plain HTML/CSS/Canvas in WebView (LineageOS Jelly), WebSocket client |
+| UI | Plain HTML/CSS/Canvas in the Echo Kiosk WebView shell (or any browser), WebSocket client |
 | Audio/vision plumbing | ffmpeg 9.1, Termux:API (`termux-microphone-record`, `termux-media-player`, `termux-camera-photo`, `termux-location`, battery/wifi info) |
 
 Full installation instructions: **[docs/SETUP.md](docs/SETUP.md)** · Device benchmarks, latency budget and war stories: **[docs/DEVICE.md](docs/DEVICE.md)**.
@@ -113,6 +113,7 @@ echo-companion/
 │   ├── turn.py          # drive a text/voice turn and print the pipeline summary
 │   └── voice_e2e.py     # speaker→mic voice query end-to-end
 ├── scripts/             # helpers for ~/ai/scripts: start-server.sh (llama-server), chat-test.sh, vision-test.sh, …
+├── kiosk/               # Echo Kiosk: 12 KB fullscreen WebView shell app (AndroidManifest.xml, src/, build.ps1, EchoKiosk.apk)
 ├── docs/
 │   ├── SETUP.md         # full from-scratch install on the phone
 │   ├── DEVICE.md        # benchmarks, latency budget, engineering notes
@@ -143,7 +144,9 @@ tail -f ~/ai/companion/logs/server.log
 
 ### One tap on the phone
 
-For day-to-day use there is a one-tap launcher: `launch.sh` starts the stack only if it is not already answering, waits for the API and opens the eyes page in the browser. Cold start (stopped → eyes on screen) measured **8 s**; warm start **1 s**.
+For day-to-day use there is a one-tap launcher: `launch.sh` starts the stack only if it is not already answering, waits for the API and opens the eyes page **full-screen** in the **Echo Kiosk** app (`kiosk/`). Cold start (stopped → eyes on screen) measured **8 s**; warm start **1 s**.
+
+**Echo Kiosk** is a 12 KB Android app (one `Activity`, one `WebView`): it loads `http://127.0.0.1:8080` with no browser chrome at all — no URL bar, no status bar, no navigation bar, no tap needed — keeps the screen on, retries every 1.5 s while the server is still starting, and sends itself to the background on Back (the page and its WebSocket stay alive, so the next launch is instant). Build it yourself with `kiosk/build.ps1` (javac → d8 → aapt2 → zipalign → apksigner, no Gradle) or install the prebuilt `kiosk/EchoKiosk.apk`. If the kiosk app is not installed, `launch.sh` falls back to Jelly via `termux-open-url`.
 
 One-time setup (already done on the reference phone; reproducible with `scripts/install-phone-shortcuts.sh`):
 
@@ -160,9 +163,10 @@ One-time setup (already done on the reference phone; reproducible with `scripts/
    adb shell appops set com.termux.widget SYSTEM_ALERT_WINDOW allow
    ```
    (or on the phone: Settings → Apps → Termux → Advanced → Draw over other apps → Allow). Logcat then confirms: `Background activity start for com.termux allowed because SYSTEM_ALERT_WINDOW permission is granted`.
-4. On the home screen: touch & hold an empty spot → **Widgets** → **Termux:Widget** → drag the shortcut widget out → pick **Echo**.
+4. Install **Echo Kiosk** (fullscreen shell, optional but recommended — otherwise Jelly's URL bar shows until you tap): `adb install -r kiosk/EchoKiosk.apk`.
+5. On the home screen: touch & hold an empty spot → **Widgets** → **Termux:Widget** → drag the shortcut widget out → pick **Echo**.
 
-After that: tap **Echo** on the home screen → the stack starts (if needed) and Jelly opens `http://127.0.0.1:8080` → tap the eyes once for full-screen and say *"Echo, …"*. With Termux:Boot the servers are already running after a reboot, so the tap only opens the UI.
+After that: tap **Echo** on the home screen → the stack starts (if needed) and **Echo Kiosk opens the eyes full-screen directly** — no URL bar, no extra tap; just say *"Echo, …"*. With Termux:Boot the servers are already running after a reboot, so the tap only opens the UI.
 
 Then just talk:
 

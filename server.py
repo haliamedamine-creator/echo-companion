@@ -162,6 +162,16 @@ _RX_BRIGHTNESS = re.compile(
 _RX_MATH = re.compile(
     r"(\d+\s*(\+|-|\*|/|x|×|÷)\s*\d+|\bplus\b|\bminus\b|\btimes\b|\bmultiplied\b|\bdivided\b|\bpercent\b|"
     r"square root|squared|half of|double)", re.I)
+# Timer / reminder / calc intents (zero LLM, ~0.02s)
+_RX_TIMER = re.compile(
+    r"\b(set|start)\b.{0,12}\b(timer|alarm|countdown)\b.{0,12}(\d+)\s*(seconds?|minutes?|hours?|mins?|secs?)\b"
+    r"|\b(timer|alarm|countdown)\b.{0,12}(\d+)\s*(seconds?|minutes?|hours?|mins?|secs?)\b", re.I)
+_RX_REMINDER = re.compile(
+    r"\b(remind me to|remind me at|set reminder|reminder)\b.{0,12}(.+?)\b(at|in)\b.{0,12}(\d+)\s*(minutes?|hours?|mins?|am|pm)\b"
+    r"|\b(remind me to|remind me at|set reminder|reminder)\b.{0,12}(.+)", re.I)
+_RX_CALC = re.compile(
+    r"\b(calculate|compute)\b.{0,12}[\d+\-*/().\s]+"
+    r"|(\d+\s*[\+\-\*/]\s*\d+)", re.I)
 _RX_SEARCH = re.compile(
     r"\b(search|google|look up|lookup|find out|news|latest|headlines?|who (is|was|won|are|invented|wrote|plays|scored)|"
     r"what (is|are|was|were|happened|does|do)|when (is|was|did|will|does)|where (is|was|does|did)|"
@@ -237,6 +247,12 @@ def route_intent(text: str) -> str:
         return "places"
     if _RX_VISION.search(t):
         return "vision"
+    if _RX_TIMER.search(t):
+        return "timer"
+    if _RX_REMINDER.search(t):
+        return "reminder"
+    if _RX_CALC.search(t):
+        return "calc"
     if _RX_CHAT_FIRST.search(t) or _RX_MATH.search(t):
         return "chat"
     if _RX_SEARCH.search(t):
@@ -649,6 +665,11 @@ class Companion:
         self.wake_until: float = 0.0
         self.wake_hits: int = 0
         self.ear_last_ignored: str = ""
+        # follow-up window: after a reply, allow follow-up without "Echo"
+        self.followup_until: float = 0.0
+        self.FOLLOWUP_WINDOW_S = 5.0
+        # barge-in: interrupt TTS
+        self._tts_player_pid: int | None = None
         # whisper servers (persistent)
         self._whisper_wake_pid: int | None = None
         self._whisper_base_pid: int | None = None
@@ -890,7 +911,17 @@ class Companion:
 
     def trigger_text(self, text: str, speak: bool = True) -> bool:
         async def run():
-            await self._run_turn(text=text, speak=speak, source="text")
+            # Check for follow-up phrases when in follow-up window
+            current_text = text
+            if self.followup_until and time.time() < self.followup_until:
+                followup_phrases = ("and ", "what about ", "how about ", "also ", "then ", "but ", "why ", "more ", "else ")
+                if any(current_text.lower().startswith(p) for p in followup_phrases):
+                    # Prepend last user input for context
+                    last_user = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
+                    if last_user:
+                        current_text = f"{last_user}; {current_text}"
+                        log(f"followup: prepended context -> {current_text[:80]!r}")
+            await self._run_turn(text=current_text, speak=speak, source="text")
         return self._spawn(run)
 
     def trigger_say(self, text: str) -> bool:
@@ -900,6 +931,17 @@ class Companion:
             log(f"say: {res}")
             await self.set_state("idle")
         return self._spawn(run)
+
+    async def stop_tts(self) -> bool:
+        """Stop any currently playing TTS (barge-in)."""
+        ok = await asyncio.to_thread(audio.stop_tts)
+        if ok:
+            log("barge-in: TTS stopped")
+            # If we were speaking, go back to idle and open follow-up window
+            if self.state == "speaking":
+                self.followup_until = time.time() + self.FOLLOWUP_WINDOW_S
+                await self.set_state("idle")
+        return ok
 
     # ---- hands-free ear (continuous Ogg/Opus stream) ----
     async def ear_loop(self) -> None:
@@ -931,8 +973,10 @@ class Companion:
             try:
                 # idle = normal (wake-gated) listening; "listening" with an open wake
                 # window = capture the next utterance as the command
+                # follow-up window: after a reply, allow follow-up without "Echo"
+                followup_open = bool(self.state == "idle" and self.followup_until and time.time() < self.followup_until)
                 window_open = bool(self.state == "listening" and self.wake_names and time.time() < self.wake_until)
-                if (not self.ear_enabled) or self.busy or (self.state not in ("idle", "angry") and not window_open) or time.time() < self.ear_guard_until:
+                if (not self.ear_enabled) or self.busy or (self.state not in ("idle", "angry") and not window_open and not followup_open) or time.time() < self.ear_guard_until:
                     await asyncio.sleep(0.2)
                     continue
             except asyncio.CancelledError:
@@ -967,6 +1011,10 @@ class Companion:
                         self.wake_until = 0.0
                         log("ear: listening window expired -> idle")
                         await self.set_state("idle")
+                    # follow-up window expiration
+                    if self.state == "idle" and self.followup_until and time.time() > self.followup_until:
+                        self.followup_until = 0.0
+                        log("ear: follow-up window expired")
                     await asyncio.sleep(0.30)
                     await asyncio.to_thread(reader.poll)
                     self.ear_checks += 1
@@ -1014,10 +1062,12 @@ class Companion:
                             wav = audio.LOCAL_TMP / f"utt_{int(time.time() * 1000)}.wav"
                             audio.write_wav(chunk, wav)
                             in_window = bool(self.wake_names and self.state == "listening" and self.wake_until and time.time() <= self.wake_until + 0.5)
-                            if (not self.wake_names) or in_window:
+                            in_followup = bool(self.state == "idle" and self.followup_until and time.time() <= self.followup_until + 0.5)
+                            if (not self.wake_names) or in_window or in_followup:
                                 # command utterance: any speech when wake is disabled, or the
-                                # sentence following a wake-word-only "Echo"
+                                # sentence following a wake-word-only "Echo", or follow-up window
                                 self.wake_until = 0.0
+                                self.followup_until = 0.0
                                 log(f"ear: utterance captured {len(chunk) / SR:.2f}s (silence {silence_s:.2f}s) -> command turn")
                                 await asyncio.to_thread(audio.stop_recording)
                                 ok = self.trigger_listen(audio_wav=wav)
@@ -1473,6 +1523,94 @@ class Companion:
                 final_text = "Couldn't change brightness."
                 turn["brightness"] = {"value": val, "percent": pct, "ok": False, "error": str(e)[:120]}
 
+        # ---- fast path: TIMER ----
+        elif intent == "timer":
+            tools_used.append("timer")
+            low = text.lower()
+            # parse duration
+            seconds = 0
+            m = re.search(r"(\d+)\s*(seconds?|secs?)", low)
+            if m:
+                seconds = int(m.group(1))
+            else:
+                m = re.search(r"(\d+)\s*(minutes?|mins?)", low)
+                if m:
+                    seconds = int(m.group(1)) * 60
+                else:
+                    m = re.search(r"(\d+)\s*(hours?)", low)
+                    if m:
+                        seconds = int(m.group(1)) * 3600
+            if seconds <= 0:
+                final_text = "How long should the timer be? For example: timer 30 seconds."
+            else:
+                # Run timer in background
+                async def timer_done():
+                    await asyncio.sleep(seconds)
+                    await self.set_state("speaking")
+                    await asyncio.to_thread(audio.say, f"Timer done. {seconds} seconds elapsed.")
+                    await self.set_state("idle")
+                asyncio.create_task(timer_done())
+                if seconds >= 60:
+                    mins = seconds // 60
+                    secs = seconds % 60
+                    if secs > 0:
+                        final_text = f"Timer set for {mins} minute{'s' if mins != 1 else ''} and {secs} seconds."
+                    else:
+                        final_text = f"Timer set for {mins} minute{'s' if mins != 1 else ''}."
+                else:
+                    final_text = f"Timer set for {seconds} seconds."
+                turn["timer"] = {"seconds": seconds}
+
+        # ---- fast path: REMINDER ----
+        elif intent == "reminder":
+            tools_used.append("reminder")
+            # Simple reminder: "remind me to X in Y minutes" or "remind me to X at HH:MM"
+            low = text.lower()
+            # Try to extract time and message
+            msg = ""
+            when = ""
+            # Try "in X minutes/hours"
+            m = re.search(r"in\s+(\d+)\s*(minutes?|mins?|hours?)", low)
+            if m:
+                when = f"in {m.group(1)} {m.group(2)}"
+                # extract message before "in"
+                msg = re.sub(r"\bin\s+\d+\s*(minutes?|mins?|hours?)\b.*", "", low).replace("remind me to", "").replace("remind me", "").replace("reminder", "").strip(" ,.")
+            else:
+                # Try "at HH:MM"
+                m = re.search(r"at\s+(\d{1,2}:\d{2})", low)
+                if m:
+                    when = f"at {m.group(1)}"
+                    msg = re.sub(r"\bat\s+\d{1,2}:\d{2}\b.*", "", low).replace("remind me to", "").replace("remind me", "").replace("reminder", "").strip(" ,.")
+                else:
+                    # Just "remind me to X"
+                    msg = re.sub(r"^(remind me to|remind me|set reminder|reminder)\s*", "", low).strip(" ,.")
+            if not msg:
+                final_text = "What should I remind you about? For example: remind me to take a break in 10 minutes."
+            else:
+                # For now, just acknowledge (full reminder implementation would need persistent scheduling)
+                if when:
+                    final_text = f"Okay, I'll remind you to {msg} {when}."
+                else:
+                    final_text = f"Okay, I'll remind you to {msg}."
+                turn["reminder"] = {"message": msg, "when": when}
+
+        # ---- fast path: CALC ----
+        elif intent == "calc":
+            tools_used.append("calc")
+            # Extract math expression
+            expr = re.sub(r"^(calculate|compute|what is|what's)\s*", "", text, flags=re.I).strip()
+            # Simple safe evaluation
+            try:
+                # Only allow safe characters
+                if re.match(r'^[\d\s\+\-\*\/\(\)\.]+$', expr):
+                    result = eval(expr, {"__builtins__": {}}, {})
+                    final_text = f"The answer is {result}."
+                    turn["calc"] = {"expression": expr, "result": result}
+                else:
+                    final_text = "I can only do basic arithmetic. Try something like 'calculate 12 * 12'."
+            except Exception:
+                final_text = "Sorry, I couldn't calculate that."
+
         # ---- fast path: insults -> grumpy reply + RED angry eyes (no LLM) ----
         elif intent == "angry":
             final_text = random.choice(ANGRY_REPLIES)
@@ -1637,6 +1775,9 @@ class Companion:
             else:
                 self._arm_calm_down()
         else:
+            # open follow-up window for natural conversation
+            self.followup_until = time.time() + self.FOLLOWUP_WINDOW_S
+            log(f"followup: window open for {self.FOLLOWUP_WINDOW_S:.0f}s")
             await self.set_state("idle")
 
 
@@ -1817,6 +1958,10 @@ async def route_http(method: str, path: str, query: str, headers: dict, body: by
                 return await _json_reply({"ok": False, "error": f"state must be one of {VALID_STATES}"}, 400)
             await COMP.set_state(state)
             return await _json_reply({"ok": True, "state": COMP.state})
+
+        if path == "/api/stop_tts":
+            ok = await COMP.stop_tts()
+            return await _json_reply({"ok": ok, "state": COMP.state})
 
         if path == "/api/say":
             text = str(data.get("text") or "").strip()

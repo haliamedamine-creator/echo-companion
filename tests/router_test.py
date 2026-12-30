@@ -91,6 +91,16 @@ ROUTER_CASES = [
     ("brightness full", "brightness"),
     ("brightness 30", "brightness"),
     ("brightness auto", "brightness"),
+    # timer / reminder / calc
+    ("timer 30 seconds", "timer"),
+    ("timer 5 minutes", "timer"),
+    ("set timer for 1 minute", "timer"),
+    ("remind me to take a break in 10 minutes", "reminder"),
+    ("remind me to call mom at 5pm", "reminder"),
+    ("set reminder to drink water", "reminder"),
+    ("calculate 12 * 12", "calc"),
+    ("calculate 15 percent of 200", "calc"),
+    ("compute 2 + 2", "calc"),
     # angry (insults -> grumpy reply + RED eyes, deterministic, no LLM)
     ("you are stupid", "angry"),
     ("you're so dumb", "angry"),

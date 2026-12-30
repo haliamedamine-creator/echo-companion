@@ -715,6 +715,15 @@ def play(wav: Path, timeout_extra: float = 5.0) -> float:
     return dur
 
 
+def stop_tts() -> bool:
+    """Stop any currently playing TTS via termux-media-player."""
+    try:
+        r = _run(["termux-media-player", "stop"], timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 def wake_chime() -> None:
     """Play a short soft two-note acknowledgement chime (392 Hz -> 494 Hz).
 

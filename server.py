@@ -86,6 +86,11 @@ VAD_MAX_UTTER = float(os.environ.get("COMPANION_VAD_MAX_UTTER", "12"))       # h
 VAD_ROTATE_S = float(os.environ.get("COMPANION_VAD_ROTATE", "300"))          # rotate idle stream file every N s
 VAD_COOLDOWN = float(os.environ.get("COMPANION_VAD_COOLDOWN", "1.6"))        # pause after the companion spoke
 
+# Wake-word specific VAD (more sensitive for keyword spotting)
+WAKE_VAD_RMS = float(os.environ.get("COMPANION_WAKE_VAD_RMS", "200"))        # lower threshold for wake word
+WAKE_VAD_HF = float(os.environ.get("COMPANION_WAKE_VAD_HF", "0.15"))         # lower hf_ratio for wake word
+WAKE_VAD_END_SILENCE = float(os.environ.get("COMPANION_WAKE_VAD_END_SILENCE", "0.6"))  # shorter silence
+
 # Wake word ("Echo"): every VAD utterance is first checked with a fast whisper
 # tiny.en pass; only utterances containing the name start a turn. Say
 # "Echo, <question>" in one breath, or just "Echo" -> chime + listening window
@@ -701,11 +706,22 @@ class Companion:
         
         if self._whisper_wake_pid is None:
             log("whisper: starting wake server (tiny.en) on :8082")
+            # Keyword spotting optimizations for wake word "Echo":
+            # - prompt biasing towards "Echo"
+            # - more sensitive thresholds for faster wake word detection
+            # - reduced audio context for faster inference
             proc = await asyncio.create_subprocess_exec(
                 str(whisper_bin),
                 "-m", str(wake_model),
                 "--host", "127.0.0.1", "--port", "8082",
                 "--threads", "4",
+                "--prompt", "Echo",
+                "--no-speech-thold", "0.1",
+                "--word-thold", "0.01",
+                "--entropy-thold", "1.0",
+                "--logprob-thold", "-1.0",
+                "--max-context", "0",  # no text context for faster inference
+                "--audio-ctx", "0",    # use full audio context
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             self._whisper_wake_pid = proc.pid
@@ -718,7 +734,7 @@ class Companion:
                         async with aiohttp.ClientSession() as s:
                             async with s.post(self._whisper_wake_url, data=b"") as r:
                                 if r.status == 200:
-                                    log("whisper: wake server ready")
+                                    log("whisper: wake server ready (keyword spotting mode)")
                                     break
                 except Exception:
                     await asyncio.sleep(0.5)
@@ -963,6 +979,7 @@ class Companion:
             f"ear: streaming hands-free listening ON (rms>={VAD_RMS:.0f}, hf>={VAD_HF}, "
             f"end-silence={VAD_END_SILENCE}s, max-utter={VAD_MAX_UTTER}s, cooldown={VAD_COOLDOWN}s, "
             f"wake={self.wake_names or 'OFF (any speech)'})"
+            f" | wake VAD: rms>={WAKE_VAD_RMS:.0f}, hf>={WAKE_VAD_HF}, end-silence={WAKE_VAD_END_SILENCE}s"
         )
         await asyncio.sleep(1.5)
         SR = 16000
@@ -1015,6 +1032,17 @@ class Companion:
                     if self.state == "idle" and self.followup_until and time.time() > self.followup_until:
                         self.followup_until = 0.0
                         log("ear: follow-up window expired")
+                    # Dynamic VAD thresholds based on state
+                    if self.state == "idle" and self.wake_names:
+                        # Wake word mode: more sensitive thresholds
+                        thr = WAKE_VAD_RMS
+                        hf_thr = WAKE_VAD_HF
+                        end_silence = WAKE_VAD_END_SILENCE
+                    else:
+                        # Normal listening mode: standard thresholds
+                        thr = VAD_RMS
+                        hf_thr = VAD_HF
+                        end_silence = VAD_END_SILENCE
                     await asyncio.sleep(0.30)
                     await asyncio.to_thread(reader.poll)
                     self.ear_checks += 1
@@ -1022,7 +1050,7 @@ class Companion:
                     while total - analyzed >= WIN:
                         seg = reader.pcm[analyzed:analyzed + WIN]
                         rms, hf = audio.pcm_window_features(seg)
-                        q = (rms >= thr and hf >= VAD_HF)
+                        q = (rms >= thr and hf >= hf_thr)
                         w_start = analyzed
                         w_end = analyzed + WIN
                         analyzed += WIN
@@ -1056,7 +1084,7 @@ class Companion:
                     if uttering:
                         silence_s = (total - last_end) / SR
                         dur_s = (total - utter_start) / SR
-                        if silence_s >= VAD_END_SILENCE or dur_s >= VAD_MAX_UTTER:
+                        if silence_s >= end_silence or dur_s >= VAD_MAX_UTTER:
                             stop_at = min(len(reader.pcm), last_end + int(0.30 * SR))
                             chunk = reader.pcm[utter_start:stop_at]
                             wav = audio.LOCAL_TMP / f"utt_{int(time.time() * 1000)}.wav"
@@ -1875,6 +1903,9 @@ async def route_http(method: str, path: str, query: str, headers: dict, body: by
                 "end_silence_s": VAD_END_SILENCE,
                 "max_utter_s": VAD_MAX_UTTER,
                 "cooldown_s": VAD_COOLDOWN,
+                "wake_rms_threshold": WAKE_VAD_RMS,
+                "wake_hf_threshold": WAKE_VAD_HF,
+                "wake_end_silence_s": WAKE_VAD_END_SILENCE,
                 "checks": COMP.ear_checks,
                 "triggers": COMP.ear_triggers,
                 "last_score": COMP.ear_last_score,

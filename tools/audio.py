@@ -37,9 +37,11 @@ WHISPER_MODEL = AI / "models" / "whisper" / "ggml-base.en.bin"
 WHISPER_WAKE_MODEL = AI / "models" / "whisper" / "ggml-tiny.en.bin"
 WHISPER_THREADS = "4"
 
-PIPER_DIR = AI / "models" / "piper"
+WHISPER_WAKE_SERVER = "http://127.0.0.1:8082/inference"   # tiny.en
+WHISPER_BASE_SERVER = "http://127.0.0.1:8083/inference"   # base.en
 PIPER_VOICE = "en_US-lessac-medium"
 PIPER_SAMPLE_RATE = 22050
+PIPER_DIR = AI / "models" / "piper"
 
 # termux-api plugin processes run in their own uid, so shared storage is used
 # for files handed to termux-microphone-record / termux-media-player.
@@ -570,6 +572,55 @@ def quick_transcribe(wav: Path, timeout: int = 60) -> str:
     if r.returncode != 0:
         raise AudioError(f"whisper-cli (wake) failed rc={r.returncode}: {(r.stderr or r.stdout).strip()[-200:]}")
     return _clean_transcript(r.stdout)
+
+
+    if r.returncode != 0:
+        raise AudioError(f"whisper-cli (wake) failed rc={r.returncode}: {(r.stderr or r.stdout).strip()[-200:]}")
+    return _clean_transcript(r.stdout)
+
+
+# ----------------------------------------------------------------------------
+# Persistent whisper-server transcription (fast, no model reload)
+# ----------------------------------------------------------------------------
+WHISPER_WAKE_SERVER = "http://127.0.0.1:8082/inference"   # tiny.en
+WHISPER_BASE_SERVER = "http://127.0.0.1:8083/inference"   # base.en
+
+def _transcribe_server(wav: Path, server_url: str, timeout: int = 30) -> str:
+    """Transcribe a WAV using a persistent whisper-server via HTTP POST."""
+    import urllib.request
+    import urllib.parse
+    wav = Path(wav)
+    if not wav.exists() or wav.stat().st_size < 1000:
+        return ""
+    if _wav_rms(wav) < SILENCE_RMS:
+        return ""
+    boundary = "----WebKitFormBoundary" + _stamp()
+    body_start = f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{wav.name}\"\r\nContent-Type: audio/wav\r\n\r\n".encode()
+    body_end = f"\r\n--{boundary}--\r\n".encode()
+    wav_data = wav.read_bytes()
+    body = body_start + wav_data + body_end
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    req = urllib.request.Request(server_url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+            return _clean_transcript(data.get("text", ""))
+    except Exception as e:
+        raise AudioError(f"whisper-server failed: {e}")
+
+
+def transcribe_server(wav: Path, timeout: int = 30) -> dict:
+    """Transcribe using persistent base.en server (for commands)."""
+    t0 = time.time()
+    wav = Path(wav)
+    text = _transcribe_server(wav, WHISPER_BASE_SERVER, timeout)
+    return {"text": text, "seconds": round(time.time() - t0, 2), "wav": str(wav)}
+
+
+def quick_transcribe_server(wav: Path, timeout: int = 15) -> str:
+    """Fast wake-word transcription using persistent tiny.en server."""
+    wav = Path(wav)
+    return _transcribe_server(wav, WHISPER_WAKE_SERVER, timeout)
 
 
 # ----------------------------------------------------------------------------

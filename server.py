@@ -37,12 +37,14 @@ summary and the on-demand vision answer (Qwen3.5-0.8B + mmproj via llama-server 
 from __future__ import annotations
 
 import asyncio
+import aiohttp
 import base64
 import hashlib
 import json
 import os
 import random
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -647,6 +649,11 @@ class Companion:
         self.wake_until: float = 0.0
         self.wake_hits: int = 0
         self.ear_last_ignored: str = ""
+        # whisper servers (persistent)
+        self._whisper_wake_pid: int | None = None
+        self._whisper_base_pid: int | None = None
+        self._whisper_wake_url = "http://127.0.0.1:8082/inference"
+        self._whisper_base_url = "http://127.0.0.1:8083/inference"
         # restore the last exchange from the persistent conversation log
         try:
             for _t in memory.recent_turns(1):
@@ -655,6 +662,104 @@ class Companion:
                     self.history.append({"role": "assistant", "content": str(_t["reply"])})
         except Exception:
             pass
+
+    async def add_ws(self, conn: WSConn) -> None:
+        self.clients.append(conn)
+        log(f"ws connect ({len(self.clients)} clients)")
+        await conn.send_json({"type": "state", "state": self.state})
+        if self.current_card:
+            await conn.send_json(self.current_card)
+
+    # ---- persistent whisper servers ----
+    async def _start_whisper_servers(self) -> None:
+        """Start persistent whisper-server processes for tiny.en (wake) and base.en (commands)."""
+        ai_dir = COMP_DIR.parent
+        whisper_bin = ai_dir / "whisper.cpp" / "build" / "bin" / "whisper-server"
+        wake_model = ai_dir / "models" / "whisper" / "ggml-tiny.en.bin"
+        base_model = ai_dir / "models" / "whisper" / "ggml-base.en.bin"
+        
+        if self._whisper_wake_pid is None:
+            log("whisper: starting wake server (tiny.en) on :8082")
+            proc = await asyncio.create_subprocess_exec(
+                str(whisper_bin),
+                "-m", str(wake_model),
+                "--host", "127.0.0.1", "--port", "8082",
+                "--threads", "4",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            self._whisper_wake_pid = proc.pid
+            # give it a moment to start
+            await asyncio.sleep(2)
+            # verify it's responding
+            for _ in range(10):
+                try:
+                    async with asyncio.timeout(2):
+                        async with aiohttp.ClientSession() as s:
+                            async with s.post(self._whisper_wake_url, data=b"") as r:
+                                if r.status == 200:
+                                    log("whisper: wake server ready")
+                                    break
+                except Exception:
+                    await asyncio.sleep(0.5)
+
+        if self._whisper_base_pid is None:
+            log("whisper: starting command server (base.en) on :8083")
+            proc = await asyncio.create_subprocess_exec(
+                str(whisper_bin),
+                "-m", str(base_model),
+                "--host", "127.0.0.1", "--port", "8083",
+                "--threads", "4",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            self._whisper_base_pid = proc.pid
+            await asyncio.sleep(2)
+            for _ in range(10):
+                try:
+                    async with asyncio.timeout(2):
+                        async with aiohttp.ClientSession() as s:
+                            async with s.post(self._whisper_base_url, data=b"") as r:
+                                if r.status == 200:
+                                    log("whisper: command server ready")
+                                    break
+                except Exception:
+                    await asyncio.sleep(0.5)
+
+    async def _stop_whisper_servers(self) -> None:
+        """Stop persistent whisper-server processes."""
+        for name, pid in (("wake", self._whisper_wake_pid), ("base", self._whisper_base_pid)):
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    log(f"whisper: stopped {name} server (pid {pid})")
+                except ProcessLookupError:
+                    pass
+                except Exception as e:
+                    log(f"whisper: error stopping {name} server: {e}")
+        self._whisper_wake_pid = None
+        self._whisper_base_pid = None
+
+    async def _transcribe_server(self, wav: Path, url: str) -> str:
+        """Transcribe a WAV using a persistent whisper-server via HTTP POST."""
+        import aiohttp
+        if not wav.exists() or wav.stat().st_size < 1000:
+            return ""
+        if audio._wav_rms(wav) < audio.SILENCE_RMS:
+            return ""
+        boundary = "----WebKitFormBoundary" + str(int(time.time() * 1000))
+        body_start = f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{wav.name}\"\r\nContent-Type: audio/wav\r\n\r\n".encode()
+        body_end = f"\r\n--{boundary}--\r\n".encode()
+        wav_data = wav.read_bytes()
+        body = body_start + wav_data + body_end
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        return audio._clean_transcript(data.get("text", ""))
+        except Exception as e:
+            log(f"whisper-server error: {e}")
+        return ""
 
     # ---- websocket plumbing ----
     async def add_ws(self, conn: WSConn) -> None:
@@ -927,7 +1032,7 @@ class Companion:
                                 break
                             # wake-word gate: fast tiny.en transcription of the utterance
                             try:
-                                quick = await asyncio.to_thread(audio.quick_transcribe, wav)
+                                quick = await COMP._transcribe_server(wav, COMP._whisper_wake_url)
                             except Exception as e:
                                 quick = ""
                                 log(f"ear: wake transcribe error: {type(e).__name__}: {e}")
@@ -1048,7 +1153,8 @@ class Companion:
             try:
                 if audio_wav is not None:
                     log(f"transcribing captured utterance {Path(audio_wav).name} ...")
-                    res = await asyncio.to_thread(audio.transcribe, audio_wav)
+                    res_text = await COMP._transcribe_server(Path(audio_wav), COMP._whisper_base_url)
+                    res = {"text": res_text, "seconds": 0, "wav": str(audio_wav)}
                 elif pre_roll is not None:
                     log(f"listening {LISTEN_SECONDS}s ...")
                     res = await asyncio.to_thread(audio.listen, LISTEN_SECONDS, pre_roll, VAD_POST)
@@ -1888,6 +1994,8 @@ async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
 
 async def main() -> None:
     log(f"companion server starting on http://{HOST}:{PORT} (llama-server: {LLAMA_URL})")
+    # Start persistent whisper servers for fast STT
+    await COMP._start_whisper_servers()
     server = await asyncio.start_server(handle_conn, HOST, PORT)
     addrs = ", ".join(str(s.getsockname()) for s in server.sockets or [])
     log(f"listening on {addrs}")

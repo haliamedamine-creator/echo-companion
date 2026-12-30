@@ -84,7 +84,13 @@ ROUTER_CASES = [
     ("torch on", "torch"),
     ("turn on flashlight", "torch"),
     ("volume up", "volume"),
+    ("volume max", "volume"),
+    ("volume 50", "volume"),
+    ("volume mute", "volume"),
     ("set brightness high", "brightness"),
+    ("brightness full", "brightness"),
+    ("brightness 30", "brightness"),
+    ("brightness auto", "brightness"),
     # angry (insults -> grumpy reply + RED eyes, deterministic, no LLM)
     ("you are stupid", "angry"),
     ("you're so dumb", "angry"),

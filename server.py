@@ -151,8 +151,12 @@ _RX_BATTERY = re.compile(r"\b(battery|battery level|charge|how much battery|powe
 _RX_WIFI = re.compile(r"\b(wifi|wi-?fi|wireless|network|signal|ssid|connected to|what network)\b", re.I)
 _RX_STOP = re.compile(r"\b(stop|shut up|be quiet|quiet|cancel|halt|enough)\b", re.I)
 _RX_TORCH = re.compile(r"\b(torch|flashlight)\b.{0,12}\b(on|off|enable|disable|turn)\b|\b(turn|switch)\b.{0,12}\b(torch|flashlight)\b", re.I)
-_RX_VOLUME = re.compile(r"\b(volume|loudness)\b.{0,12}\b(up|down|high|low|max|min|mute|unmute|set)\b|\b(set|change)\b.{0,12}\b(volume|loudness)\b", re.I)
-_RX_BRIGHTNESS = re.compile(r"\b(brightness|screen brightness)\b.{0,12}\b(up|down|high|low|max|min|set)\b|\b(set|change)\b.{0,12}\b(brightness|screen brightness)\b", re.I)
+_RX_VOLUME = re.compile(
+    r"\b(volume|loudness)\b.{0,12}\b(up|down|high|low|max|min|mute|unmute|set|\d{1,2})\b"
+    r"|\b(set|change)\b.{0,12}\b(volume|loudness)\b", re.I)
+_RX_BRIGHTNESS = re.compile(
+    r"\b(brightness|screen brightness)\b.{0,12}\b(up|down|high|low|max|min|auto|full|\d{1,3})\b"
+    r"|\b(set|change)\b.{0,12}\b(brightness|screen brightness)\b", re.I)
 _RX_MATH = re.compile(
     r"(\d+\s*(\+|-|\*|/|x|×|÷)\s*\d+|\bplus\b|\bminus\b|\btimes\b|\bmultiplied\b|\bdivided\b|\bpercent\b|"
     r"square root|squared|half of|double)", re.I)
@@ -1277,21 +1281,91 @@ class Companion:
         # ---- fast path: TORCH / flashlight ----
         elif intent == "torch":
             tools_used.append("torch")
-            # termux has no native torch API; suggest the user use quick settings
-            final_text = "I can't control the flashlight directly. Swipe down from the top and tap the torch icon."
-            turn["torch"] = {"note": "no_termux_api"}
+            # termux-torch: on | off
+            low = text.lower()
+            if "off" in low and "on" not in low:
+                action = "off"
+            else:
+                action = "on"
+            try:
+                await asyncio.to_thread(subprocess.run, ["termux-torch", action], check=True, timeout=5)
+                final_text = f"Torch {action}."
+                turn["torch"] = {"action": action, "ok": True}
+            except Exception as e:
+                log(f"torch error: {e}")
+                final_text = f"Couldn't turn torch {action}."
+                turn["torch"] = {"action": action, "ok": False, "error": str(e)[:120]}
 
         # ---- fast path: VOLUME ----
         elif intent == "volume":
             tools_used.append("volume")
-            final_text = "I can't change the volume directly. Use the volume buttons on the side."
-            turn["volume"] = {"note": "no_termux_api"}
+            # termux-volume stream volume (0-15 typically). Use "music" stream for media volume.
+            low = text.lower()
+            vol = None
+            if "max" in low or "full" in low or "100" in low:
+                vol = "15"
+            elif "half" in low or "50" in low:
+                vol = "8"
+            elif "mute" in low or "zero" in low or "off" in low:
+                vol = "0"
+            else:
+                # try to extract a number
+                m = re.search(r"\b(\d{1,2})\b", low)
+                if m:
+                    v = int(m.group(1))
+                    vol = str(min(15, max(0, v)))
+            if vol is None:
+                # default: up a bit
+                vol = "12"
+            try:
+                await asyncio.to_thread(subprocess.run, ["termux-volume", "music", vol], check=True, timeout=5)
+                pct = round(int(vol) / 15 * 100)
+                final_text = f"Volume set to {pct}%."
+                turn["volume"] = {"stream": "music", "level": int(vol), "percent": pct, "ok": True}
+            except Exception as e:
+                log(f"volume error: {e}")
+                final_text = "Couldn't change volume."
+                turn["volume"] = {"stream": "music", "level": vol, "ok": False, "error": str(e)[:120]}
 
         # ---- fast path: BRIGHTNESS ----
         elif intent == "brightness":
             tools_used.append("brightness")
-            final_text = "I can't change the screen brightness. Swipe down from the top and adjust the slider."
-            turn["brightness"] = {"note": "no_termux_api"}
+            # termux-brightness 0-255 or "auto"
+            low = text.lower()
+            if "auto" in low:
+                val = "auto"
+                pct = "auto"
+            elif "max" in low or "full" in low or "100" in low:
+                val = "255"
+                pct = "100%"
+            elif "min" in low or "zero" in low or "off" in low:
+                val = "0"
+                pct = "0%"
+            elif "half" in low or "50" in low:
+                val = "128"
+                pct = "50%"
+            else:
+                m = re.search(r"\b(\d{1,3})\b", low)
+                if m:
+                    v = int(m.group(1))
+                    if v <= 100:
+                        # assume percentage
+                        val = str(int(v * 255 / 100))
+                        pct = f"{v}%"
+                    else:
+                        val = str(min(255, max(0, v)))
+                        pct = f"{round(int(val) / 255 * 100)}%"
+                else:
+                    val = "200"  # default ~78%
+                    pct = "78%"
+            try:
+                await asyncio.to_thread(subprocess.run, ["termux-brightness", val], check=True, timeout=5)
+                final_text = f"Brightness set to {pct}."
+                turn["brightness"] = {"value": val, "percent": pct, "ok": True}
+            except Exception as e:
+                log(f"brightness error: {e}")
+                final_text = "Couldn't change brightness."
+                turn["brightness"] = {"value": val, "percent": pct, "ok": False, "error": str(e)[:120]}
 
         # ---- fast path: insults -> grumpy reply + RED angry eyes (no LLM) ----
         elif intent == "angry":
